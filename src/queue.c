@@ -5825,6 +5825,10 @@ static void
 _dispatch_mgr_priority_init(void)
 {
 #if !defined(_WIN32)
+	// Darling gets the manager thread from the workqueue, so
+	// _dispatch_mgr_root_queue_init() never ran and the attr below was never
+	// initialized (pthread_attr_getschedparam() failed with EINVAL).
+	dispatch_once_f(&_dispatch_mgr_sched_pred, NULL, _dispatch_mgr_sched_init);
 	dispatch_pthread_root_queue_context_t pqc = _dispatch_mgr_root_queue.do_ctxt;
 	pthread_attr_t *attr = &pqc->dpq_thread_attr;
 	struct sched_param param;
