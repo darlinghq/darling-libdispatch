@@ -3679,8 +3679,9 @@ _dispatch_lane_drain(dispatch_lane_t dq, dispatch_invoke_context_t dic,
 			break;
 		}
 		if (likely(flags & DISPATCH_INVOKE_WORKLOOP_DRAIN)) {
-			dispatch_workloop_t dwl = (dispatch_workloop_t)_dispatch_get_wlh();
-			if (unlikely(_dispatch_queue_max_qos(dwl) > dwl->dwl_drained_qos)) {
+			// Userspace workloops can run with an anonymous event-loop handle.
+			dispatch_workloop_t dwl = _dispatch_wlh_to_workloop(_dispatch_get_wlh());
+			if (dwl && unlikely(_dispatch_queue_max_qos(dwl) > dwl->dwl_drained_qos)) {
 				break;
 			}
 		}
@@ -5375,8 +5376,8 @@ _dispatch_channel_invoke_checks(dispatch_channel_t dch,
 		_dispatch_return_to_kernel();
 	}
 	if (likely(dcic->dcic_flags & DISPATCH_INVOKE_WORKLOOP_DRAIN)) {
-		dispatch_workloop_t dwl = (dispatch_workloop_t)_dispatch_get_wlh();
-		if (unlikely(_dispatch_queue_max_qos(dwl) > dwl->dwl_drained_qos)) {
+		dispatch_workloop_t dwl = _dispatch_wlh_to_workloop(_dispatch_get_wlh());
+		if (dwl && unlikely(_dispatch_queue_max_qos(dwl) > dwl->dwl_drained_qos)) {
 			dcic->dcic_tq = dch->do_targetq;
 			return false;
 		}
@@ -5824,6 +5825,10 @@ static void
 _dispatch_mgr_priority_init(void)
 {
 #if !defined(_WIN32)
+	// Darling gets the manager thread from the workqueue, so
+	// _dispatch_mgr_root_queue_init() never ran and the attr below was never
+	// initialized (pthread_attr_getschedparam() failed with EINVAL).
+	dispatch_once_f(&_dispatch_mgr_sched_pred, NULL, _dispatch_mgr_sched_init);
 	dispatch_pthread_root_queue_context_t pqc = _dispatch_mgr_root_queue.do_ctxt;
 	pthread_attr_t *attr = &pqc->dpq_thread_attr;
 	struct sched_param param;
