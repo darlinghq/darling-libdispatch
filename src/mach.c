@@ -709,7 +709,13 @@ _dispatch_mach_merge_msg(dispatch_unote_t du, uint32_t flags,
 	// Note: it is ok to do a relaxed load of the dq_state_bits as we only care
 	// about bits that are in the top bits of the 64bit dq_state.
 	// This avoids expensive CAS on 32bit acrhictures.
+	//
+	// A channel being canceled also needs the wakeup: its unregistration of the
+	// receive knote may have found the knote disabled because this very event was
+	// being delivered (EINPROGRESS, deferred delete), and nothing else tells the
+	// channel to retry once this merge has re-synchronized the unote state.
 	if (unlikely(_dispatch_unote_needs_delete(du) ||
+			(_dispatch_queue_atomic_flags(dm) & DSF_CANCELED) ||
 			_dq_state_is_activating((uint64_t)dm->dq_state_bits << 32))) {
 		return dx_wakeup(dm, 0, DISPATCH_WAKEUP_EVENT |
 				DISPATCH_WAKEUP_CLEAR_ACTIVATING |
