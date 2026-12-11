@@ -36,6 +36,7 @@
 #define __DISPATCH_BUILDING_DISPATCH__
 #define __DISPATCH_INDIRECT__
 #define __OS_WORKGROUP_INDIRECT__
+#define __OS_WORKGROUP_PRIVATE_INDIRECT__
 
 #ifdef __APPLE__
 #include <Availability.h>
@@ -121,10 +122,10 @@
 
 #ifndef DISPATCH_HIDE_SYMBOL
 #if TARGET_OS_MAC && !TARGET_OS_IPHONE
-#define DISPATCH_HIDE_SYMBOL(sym, osx, ios, tvos, watchos) \
+#define DISPATCH_HIDE_SYMBOL(sym, osx, ios, tvos, watchos, ros) \
 		__DISPATCH_HIDE_SYMBOL(sym, osx)
 #else
-#define DISPATCH_HIDE_SYMBOL(sym, osx, ios, tvos, watchos)
+#define DISPATCH_HIDE_SYMBOL(sym, osx, ios, tvos, watchos, ros)
 #endif
 #endif
 
@@ -195,6 +196,7 @@ typedef union {
 	struct dispatch_io_s *_dchannel;
 
 	struct dispatch_continuation_s *_dc;
+	struct dispatch_swift_continuation_s *_dsjc;
 	struct dispatch_sync_context_s *_dsc;
 	struct dispatch_operation_s *_doperation;
 	struct dispatch_disk_s *_ddisk;
@@ -217,10 +219,12 @@ upcast(dispatch_object_t dou)
 #endif // __OBJC__
 
 #include <os/object.h>
+#if HAVE_MACH
 #include <os/workgroup_base.h>
 #include <os/workgroup_object.h>
 #include <os/workgroup_interval.h>
 #include <os/workgroup_parallel.h>
+#endif
 #include <dispatch/time.h>
 #include <dispatch/object.h>
 #include <dispatch/queue.h>
@@ -238,16 +242,22 @@ upcast(dispatch_object_t dou)
 #include <pthread.h>
 #endif
 #include "os/object_private.h"
+#if HAVE_MACH
 #include "os/eventlink_private.h"
 #include "os/workgroup_object_private.h"
 #include "os/workgroup_interval_private.h"
+#endif
+#include "apply_private.h"
 #include "queue_private.h"
 #include "channel_private.h"
 #include "workloop_private.h"
 #include "source_private.h"
+#if HAVE_MACH
 #include "mach_private.h"
+#endif
 #include "data_private.h"
 #include "time_private.h"
+#include "swift_concurrency_private.h"
 #include "os/voucher_private.h"
 #include "os/voucher_activity_private.h"
 #include "io_private.h"
@@ -479,7 +489,7 @@ DISPATCH_EXPORT DISPATCH_NOTHROW void dispatch_atfork_child(void);
 #define TRASHIT(x) do {(x) = (void *)-1;} while (0)
 #else // DISPATCH_DEBUG
 #ifndef TRASHIT
-#define TRASHIT(x)
+#define TRASHIT(x) do {(x) = (void *)0;} while (0)
 #endif
 #endif // DISPATCH_DEBUG
 #define _LIST_TRASH_ENTRY(elm, field) do { \
@@ -497,6 +507,8 @@ DISPATCH_EXPORT DISPATCH_NOTHROW void dispatch_atfork_child(void);
 
 #define DISPATCH_MODE_STRICT    (1U << 0)
 #define DISPATCH_MODE_NO_FAULTS (1U << 1)
+#define DISPATCH_COOPERATIVE_POOL_STRICT (1U << 2)
+#define DISPATCH_MODE_VOUCHER_DYNAMIC    (1U << 3)
 extern uint8_t _dispatch_mode;
 
 DISPATCH_EXPORT DISPATCH_NOINLINE DISPATCH_COLD
@@ -661,7 +673,14 @@ void _dispatch_call_block_and_release(void *block);
 bool _dispatch_parse_bool(const char *v);
 bool _dispatch_getenv_bool(const char *env, bool default_v);
 void _dispatch_temporary_resource_shortage(void);
+#ifdef __APPLE__
+#if defined(_MALLOC_TYPE_ENABLED) && _MALLOC_TYPE_ENABLED
+void *_dispatch_calloc_typed(size_t num_items, size_t size, malloc_type_id_t type_id);
+#endif // defined(_MALLOC_TYPE_ENABLED) && _MALLOC_TYPE_ENABLED
+void *_dispatch_calloc(size_t num_items, size_t size) _MALLOC_TYPED(_dispatch_calloc_typed, 2);
+#else
 void *_dispatch_calloc(size_t num_items, size_t size);
+#endif
 const char *_dispatch_strdup_if_mutable(const char *str);
 void _dispatch_vtable_init(void);
 char *_dispatch_get_build(void);
@@ -737,6 +756,31 @@ _dispatch_fork_becomes_unsafe(void)
 #endif
 #endif // !defined(DISPATCH_USE_WORKQUEUE_NARROWING)
 
+#ifndef DISPATCH_USE_COOPERATIVE_WORKQUEUE
+#if defined(WORKQ_FEATURE_COOPERATIVE_WORKQ) && DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(120000)
+#define DISPATCH_USE_COOPERATIVE_WORKQUEUE 1
+#else
+#define DISPATCH_USE_COOPERATIVE_WORKQUEUE 0
+#endif
+#endif
+
+#ifndef DISPATCH_USE_OS_WORKGROUP_TG_PREADOPTION
+#if DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(140300)
+#define DISPATCH_USE_OS_WORKGROUP_TG_PREADOPTION 1
+#else
+#define DISPATCH_USE_OS_WORKGROUP_TG_PREADOPTION 0
+#endif
+#endif // !defined(DISPATCH_USE_OS_WORKGROUP_TG_PREADOPTION)
+
+#ifndef DISPATCH_SUPPORTS_THREAD_BOUND_KQWL
+#if DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(150000)
+#define DISPATCH_SUPPORTS_THREAD_BOUND_KQWL 1
+#define DISPATCH_MAX_THREAD_BOUND_KQWL 4
+#else
+#define DISPATCH_SUPPORTS_THREAD_BOUND_KQWL 0
+#endif
+#endif // !defined(DISPATCH_SUPPORTS_THREAD_BOUND_KQWL)
+
 #ifndef DISPATCH_USE_PTHREAD_ROOT_QUEUES
 #if defined(__BLOCKS__) && defined(__APPLE__)
 #define DISPATCH_USE_PTHREAD_ROOT_QUEUES 1 // <rdar://problem/10719357>
@@ -783,22 +827,6 @@ _dispatch_fork_becomes_unsafe(void)
 #endif
 #endif // !defined(DISPATCH_USE_KEVENT_WORKLOOP)
 
-#ifndef DISPATCH_USE_WL_SYNC_IPC_HANDOFF
-#if DISPATCH_USE_KEVENT_WORKLOOP && DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(109900)
-#define DISPATCH_USE_WL_SYNC_IPC_HANDOFF 1
-#else
-#define DISPATCH_USE_WL_SYNC_IPC_HANDOFF 0
-#endif
-#endif // !defined DISPATCH_USE_WL_SYNC_IPC_HANDOFF
-
-#ifndef DISPATCH_USE_KEVENT_SETUP
-#if DISPATCH_USE_KEVENT_WORKLOOP && DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(109900)
-#define DISPATCH_USE_KEVENT_SETUP 1
-#else
-#define DISPATCH_USE_KEVENT_SETUP 0
-#endif
-#endif // !defined(DISPATCH_USE_KEVENT_SETUP)
-
 #ifdef EVFILT_MEMORYSTATUS
 #ifndef DISPATCH_USE_MEMORYSTATUS
 #define DISPATCH_USE_MEMORYSTATUS 1
@@ -821,12 +849,6 @@ extern int malloc_engaged_nano(void);
 #endif // __has_include(<malloc_private.h)
 #if DISPATCH_USE_MEMORYPRESSURE_SOURCE
 extern bool _dispatch_memory_warn;
-#endif
-
-#if defined(MACH_MSG_QOS_LAST) && DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(101600)
-#define DISPATCH_USE_MACH_MSG_PRIORITY_COMBINED 1
-#else
-#define DISPATCH_USE_MACH_MSG_PRIORITY_COMBINED 0
 #endif
 
 #if defined(F_SETNOSIGPIPE) && defined(F_GETNOSIGPIPE)
@@ -1013,7 +1035,7 @@ _dispatch_ktrace_impl(uint32_t code, uint64_t a, uint64_t b,
 #endif
 
 #ifndef VOUCHER_USE_PERSONA
-#if VOUCHER_USE_MACH_VOUCHER && defined(BANK_PERSONA_TOKEN) && \
+#if VOUCHER_USE_MACH_VOUCHER && \
 		!TARGET_OS_SIMULATOR && !TARGET_CPU_ARM
 #define VOUCHER_USE_PERSONA 1
 #else
@@ -1030,13 +1052,31 @@ _dispatch_ktrace_impl(uint32_t code, uint64_t a, uint64_t b,
 #define VOUCHER_USE_PERSONA 0
 #endif // VOUCHER_USE_MACH_VOUCHER
 
+#ifndef VOUCHER_USE_PERSONA_ADOPT_ANY
+#if VOUCHER_USE_PERSONA && defined(BANK_PERSONA_ADOPT_ANY) &&  \
+	DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(120000)
+#define VOUCHER_USE_PERSONA_ADOPT_ANY 1
+#else
+#define VOUCHER_USE_PERSONA_ADOPT_ANY 0
+#endif
+#endif
+
 #ifndef OS_EVENTLINK_USE_MACH_EVENTLINK
-#if DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(101600) && __has_include(<mach/mach_eventlink.h>)
+#if __has_include(<mach/mach_eventlink.h>)
 #define OS_EVENTLINK_USE_MACH_EVENTLINK 1
 #else
 #define OS_EVENTLINK_USE_MACH_EVENTLINK 0
 #endif
 #endif // OS_EVENTLINK_USE_MACH_EVENTLINK
+
+#ifndef DISPATCH_SEND_ACTIVITY_IN_MSGV
+#error __OPEN_SOURCE__ unhandled OS version check
+#if DISPATCH_MIN_REQUIRED_OSX_AT_LEAST(130000) && (defined(__arm64__) || defined(__LP64__))
+#define DISPATCH_SEND_ACTIVITY_IN_MSGV 1
+#else
+#define DISPATCH_SEND_ACTIVITY_IN_MSGV 0
+#endif
+#endif // DISPATCH_SEND_ACTIVITY_IN_MSGV
 
 #define _dispatch_hardware_crash() \
 		__asm__(""); __builtin_trap() // <rdar://problem/17464981>
@@ -1151,6 +1191,10 @@ extern bool _dispatch_kevent_workqueue_enabled;
 #define _dispatch_kevent_workqueue_enabled (0)
 #endif // DISPATCH_USE_KEVENT_WORKQUEUE
 
+#if DISPATCH_SUPPORTS_THREAD_BOUND_KQWL
+extern int _dispatch_thread_bound_kqwl_count;
+#endif // DISPATCH_SUPPORTS_THREAD_BOUND_KQWL
+
 #if DISPATCH_USE_KEVENT_WORKLOOP
 #if !DISPATCH_USE_KEVENT_WORKQUEUE || !DISPATCH_USE_KEVENT_QOS
 #error Invalid build configuration
@@ -1159,8 +1203,10 @@ extern bool _dispatch_kevent_workqueue_enabled;
 
 /* #includes dependent on internal.h */
 #include "object_internal.h"
+#if HAVE_MACH
 #include "workgroup_internal.h"
 #include "eventlink_internal.h"
+#endif
 #include "semaphore_internal.h"
 #include "introspection_internal.h"
 #include "queue_internal.h"

@@ -30,7 +30,7 @@ _os_object_retain_count(_os_object_t obj)
 	if (unlikely(xref_cnt == _OS_OBJECT_GLOBAL_REFCNT)) {
 		return ULONG_MAX; // global object
 	}
-	return (unsigned long)(xref_cnt + 1);
+	return (unsigned long)(xref_cnt);
 }
 
 DISPATCH_NOINLINE
@@ -66,7 +66,7 @@ _os_object_t
 _os_object_retain(_os_object_t obj)
 {
 	int xref_cnt = _os_object_xrefcnt_inc_orig(obj);
-	if (unlikely(xref_cnt < 0)) {
+	if (unlikely(xref_cnt < 1)) {
 		_OS_OBJECT_CLIENT_CRASH("Resurrection of an object");
 	}
 	return obj;
@@ -77,10 +77,10 @@ _os_object_t
 _os_object_retain_with_resurrect(_os_object_t obj)
 {
 	int xref_cnt = _os_object_xrefcnt_inc_orig(obj) + 1;
-	if (unlikely(xref_cnt < 0)) {
+	if (unlikely(xref_cnt < 1)) {
 		_OS_OBJECT_CLIENT_CRASH("Resurrection of an over-released object");
 	}
-	if (unlikely(xref_cnt == 0)) {
+	if (unlikely(xref_cnt == 1)) {
 		_os_object_retain_internal(obj);
 	}
 	return obj;
@@ -91,10 +91,10 @@ static inline bool
 _os_object_release_inline(_os_object_t obj)
 {
 	int xref_cnt = _os_object_xrefcnt_dec(obj);
-	if (likely(xref_cnt >= 0)) {
+	if (likely(xref_cnt >= 1)) {
 		return false;
 	}
-	if (unlikely(xref_cnt < -1)) {
+	if (unlikely(xref_cnt < 0)) {
 		_OS_OBJECT_CLIENT_CRASH("Over-release of an object");
 	}
 	return true;
@@ -123,14 +123,14 @@ bool
 _os_object_retain_weak(_os_object_t obj)
 {
 	int xref_cnt, nxref_cnt;
-	os_atomic_rmw_loop2o(obj, os_obj_xref_cnt, xref_cnt, nxref_cnt, relaxed, {
+	os_atomic_rmw_loop(&obj->os_obj_xref_cnt, xref_cnt, nxref_cnt, relaxed, {
 		if (unlikely(xref_cnt == _OS_OBJECT_GLOBAL_REFCNT)) {
 			os_atomic_rmw_loop_give_up(return true); // global object
 		}
-		if (unlikely(xref_cnt == -1)) {
+		if (unlikely(xref_cnt == 0)) {
 			os_atomic_rmw_loop_give_up(return false);
 		}
-		if (unlikely(xref_cnt < -1)) {
+		if (unlikely(xref_cnt < 0)) {
 			os_atomic_rmw_loop_give_up(goto overrelease);
 		}
 		nxref_cnt = xref_cnt + 1;
@@ -144,10 +144,10 @@ bool
 _os_object_allows_weak_reference(_os_object_t obj)
 {
 	int xref_cnt = obj->os_obj_xref_cnt;
-	if (unlikely(xref_cnt == -1)) {
+	if (unlikely(xref_cnt == 0)) {
 		return false;
 	}
-	if (unlikely(xref_cnt < -1)) {
+	if (unlikely(xref_cnt < 0)) {
 		_OS_OBJECT_CLIENT_CRASH("Over-release of an object");
 	}
 	return true;
@@ -167,6 +167,20 @@ _dispatch_object_alloc(const void *vtable, size_t size)
 	return dou._do;
 #else
 	return _os_object_alloc_realized(vtable, size);
+#endif
+}
+
+void *
+_dispatch_object_alloc_bridged(const void *vtable, size_t size)
+{
+#if OS_OBJECT_HAVE_OBJC1
+	const struct dispatch_object_vtable_s *_vtable = vtable;
+	dispatch_object_t dou;
+	dou._os_obj = _os_object_alloc_bridged(_vtable->_os_obj_objc_isa, size);
+	dou._do->do_vtable = vtable;
+	return dou._do;
+#else
+	return _os_object_alloc_bridged(vtable, size);
 #endif
 }
 
@@ -226,9 +240,11 @@ _dispatch_xref_dispose(dispatch_object_t dou)
 			_dispatch_mach_xref_dispose(dou._dm);
 			break;
 #endif
+#if DISPATCH_COCOA_COMPAT
 		case DISPATCH_QUEUE_RUNLOOP_TYPE:
 			_dispatch_runloop_queue_xref_dispose(dou._dl);
 			break;
+#endif
 		}
 	}
 	return _dispatch_release_tailcall(dou._os_obj);
@@ -249,7 +265,7 @@ _dispatch_dispose(dispatch_object_t dou)
 	if (unlikely(tq && tq->dq_serialnum == DISPATCH_QUEUE_SERIAL_NUMBER_WLF)) {
 		// the workloop fallback global queue is never serviced, so redirect
 		// the finalizer onto a global queue
-		tq = _dispatch_get_root_queue(DISPATCH_QOS_DEFAULT, false)->_as_dq;
+		tq = _dispatch_get_root_queue(DISPATCH_QOS_DEFAULT, 0)->_as_dq;
 	}
 
 	dx_dispose(dou._do, &allow_free);
@@ -257,7 +273,7 @@ _dispatch_dispose(dispatch_object_t dou)
 	// Past this point, the only thing left of the object is its memory
 	if (likely(allow_free)) {
 		_dispatch_object_finalize(dou);
-		_dispatch_object_dealloc(dou);
+		dx_dealloc(dou._do);
 	}
 	if (func && ctxt) {
 		dispatch_async_f(tq, ctxt, func);
@@ -303,6 +319,13 @@ dispatch_set_target_queue(dispatch_object_t dou, dispatch_queue_t tq)
 			_dispatch_object_is_root_or_base_queue(dou))) {
 		return;
 	}
+
+	if (unlikely(tq && _dispatch_queue_is_cooperative(tq) &&
+			!_dispatch_object_supported_on_cooperative_queue(dou))) {
+		DISPATCH_CLIENT_CRASH(dou._do,
+			"Cannot target the cooperative root queue - not implemented");
+	}
+
 	if (dx_cluster(dou._do) == _DISPATCH_QUEUE_CLUSTER) {
 		return _dispatch_lane_set_target_queue(dou._dl, tq);
 	}
@@ -313,6 +336,7 @@ dispatch_set_target_queue(dispatch_object_t dou, dispatch_queue_t tq)
 	if (tq == DISPATCH_TARGET_QUEUE_DEFAULT) {
 		tq = _dispatch_get_default_queue(false);
 	}
+
 	_dispatch_object_set_target_queue_inline(dou._do, tq);
 }
 
@@ -340,6 +364,10 @@ dispatch_suspend(dispatch_object_t dou)
 		return;
 	}
 	if (dx_cluster(dou._do) == _DISPATCH_QUEUE_CLUSTER) {
+		if (unlikely((dx_metatype(dou._do) == _DISPATCH_WORKLOOP_TYPE) &&
+			_dispatch_workloop_uses_bound_thread(dou._dwl))) {
+			_OS_OBJECT_CLIENT_CRASH("Object type does not support suspension");
+		}
 		return _dispatch_lane_suspend(dou._dl);
 	}
 }
@@ -353,6 +381,10 @@ dispatch_resume(dispatch_object_t dou)
 		return;
 	}
 	if (dx_cluster(dou._do) == _DISPATCH_QUEUE_CLUSTER) {
+		if (unlikely((dx_metatype(dou._do) == _DISPATCH_WORKLOOP_TYPE) &&
+			_dispatch_workloop_uses_bound_thread(dou._dwl))) {
+			_OS_OBJECT_CLIENT_CRASH("Object type does not support resume");
+		}
 		_dispatch_lane_resume(dou._dl, DISPATCH_RESUME);
 	}
 }
@@ -361,5 +393,5 @@ size_t
 _dispatch_object_debug_attr(dispatch_object_t dou, char* buf, size_t bufsiz)
 {
 	return dsnprintf(buf, bufsiz, "xref = %d, ref = %d, ",
-			dou._do->do_xref_cnt + 1, dou._do->do_ref_cnt + 1);
+			dou._do->do_xref_cnt, dou._do->do_ref_cnt);
 }
