@@ -38,6 +38,8 @@
 #define OS_OBJECT_DECL_SUBCLASS(name, super)  DISPATCH_DECL(name)
 #endif
 
+#define DISPATCH_CLASS(name) OS_dispatch_##name
+
 #if USE_OBJC
 #define OS_OBJECT_EXTRA_VTABLE_SYMBOL(name) _OS_##name##_vtable
 #define DISPATCH_CLASS_SYMBOL(name) OS_dispatch_##name##_class
@@ -49,10 +51,9 @@
 		"__" OS_STRINGIFY(name) "_vtable"
 #define DISPATCH_CLASS_SYMBOL(name) _dispatch_##name##_vtable
 #define DISPATCH_CLASS_RAW_SYMBOL_NAME(name) \
-		"__dispatch_" OS_STRINGIFY(name) "_vtable"
+		"__" OS_STRINGIFY(DISPATCH_CLASS(name)) "_vtable"
 #endif
 
-#define DISPATCH_CLASS(name) OS_dispatch_##name
 #if USE_OBJC
 #define DISPATCH_OBJC_CLASS_DECL(name) \
 		extern void *DISPATCH_CLASS_SYMBOL(name) \
@@ -186,6 +187,7 @@
 	unsigned long const do_type; \
 	void DISPATCH_VTABLE_ENTRY(do_dispose)(struct x##_s *, \
 			bool *allow_free); \
+	void DISPATCH_VTABLE_ENTRY(do_dealloc)(dispatch_object_t); \
 	size_t DISPATCH_VTABLE_ENTRY(do_debug)(struct x##_s *, \
 			char *, size_t); \
 	void DISPATCH_VTABLE_ENTRY(do_invoke)(struct x##_s *, \
@@ -201,6 +203,7 @@
 	const char *const do_kind; \
 	void DISPATCH_VTABLE_ENTRY(do_dispose)(struct x##_s *, \
 			bool *allow_free); \
+	void DISPATCH_VTABLE_ENTRY(do_dealloc)(dispatch_object_t); \
 	size_t DISPATCH_VTABLE_ENTRY(do_debug)(struct x##_s *, \
 			char *, size_t); \
 	void DISPATCH_VTABLE_ENTRY(do_invoke)(struct x##_s *, \
@@ -220,6 +223,7 @@
 #define dx_metatype(x) (dx_vtable(x)->do_type & _DISPATCH_META_TYPE_MASK)
 #define dx_cluster(x) (dx_vtable(x)->do_type & _DISPATCH_TYPE_CLUSTER_MASK)
 #define dx_hastypeflag(x, f) (dx_vtable(x)->do_type & _DISPATCH_##f##_TYPEFLAG)
+#define dx_dealloc(x) dx_vtable(x)->do_dealloc((dispatch_object_t) x)
 #define dx_debug(x, y, z) dx_vtable(x)->do_debug((x), (y), (z))
 #define dx_dispose(x, y) dx_vtable(x)->do_dispose(x, y)
 #define dx_invoke(x, y, z) dx_vtable(x)->do_invoke(x, y, z)
@@ -291,14 +295,22 @@ typedef struct dispatch_invoke_context_s {
 #if DISPATCH_USE_WORKQUEUE_NARROWING
 #define DISPATCH_THREAD_IS_NARROWING 1
 
-#define dispatch_with_disabled_narrowing(dic, ...) ({ \
+#if DISPATCH_USE_COOPERATIVE_WORKQUEUE
+#define dispatch_with_disabled_narrowing(dic, flags, ...) ({ \
+	flags |= DISPATCH_INVOKE_DISABLED_NARROWING; \
+	__VA_ARGS__; \
+	flags &= ~DISPATCH_INVOKE_DISABLED_NARROWING; \
+})
+#else /* DISPATCH_USE_COOPERATIVE_WORKQUEUE */
+#define dispatch_with_disabled_narrowing(dic, flags, ...) ({ \
 		uint64_t suspend_narrow_check = dic->dic_next_narrow_check; \
 		dic->dic_next_narrow_check = 0; \
 		__VA_ARGS__; \
 		dic->dic_next_narrow_check = suspend_narrow_check; \
 	})
+#endif /* DISPATCH_USE_COOPERATIVE_WORKQUEUE */
 #else
-#define dispatch_with_disabled_narrowing(dic, ...) __VA_ARGS__
+#define dispatch_with_disabled_narrowing(dic, flags, ...) __VA_ARGS__
 #endif
 
 DISPATCH_OPTIONS(dispatch_invoke_flags, uint32_t,
@@ -324,8 +336,13 @@ DISPATCH_OPTIONS(dispatch_invoke_flags, uint32_t,
 	// @const DISPATCH_INVOKE_DISALLOW_SYNC_WAITERS
 	// The next serial drain should not allow sync waiters.
 	//
+	// @const DISPATCH_INVOKE_AGAIN
+	// This object is being invoked again because unlocking the object after
+	// the first invoke failed
+	//
 	DISPATCH_INVOKE_ASYNC_REPLY				= 0x00000004,
 	DISPATCH_INVOKE_DISALLOW_SYNC_WAITERS	= 0x00000008,
+	DISPATCH_INVOKE_AGAIN					= 0x00000010,
 
 	// Below this point flags are propagated to recursive calls to drain(),
 	// continuation pop() or dx_invoke().
@@ -352,11 +369,15 @@ DISPATCH_OPTIONS(dispatch_invoke_flags, uint32_t,
 	// The queue at the bottom of this drain is a workloop that supports
 	// reordering.
 	//
+	// @const DISPATCH_INVOKE_COOPERATIVE_DRAIN
+	// The queue at the bottom of this drain is a cooperative global queue
+	//
 	DISPATCH_INVOKE_WORKER_DRAIN			= 0x00010000,
 	DISPATCH_INVOKE_REDIRECTING_DRAIN		= 0x00020000,
 	DISPATCH_INVOKE_MANAGER_DRAIN			= 0x00040000,
 	DISPATCH_INVOKE_THREAD_BOUND			= 0x00080000,
 	DISPATCH_INVOKE_WORKLOOP_DRAIN			= 0x00100000,
+	DISPATCH_INVOKE_COOPERATIVE_DRAIN		= 0x00200000,
 #define _DISPATCH_INVOKE_DRAIN_MODE_MASK	  0x00ff0000u
 
 	// Autoreleasing modes
@@ -370,6 +391,10 @@ DISPATCH_OPTIONS(dispatch_invoke_flags, uint32_t,
 	DISPATCH_INVOKE_AUTORELEASE_ALWAYS		= 0x01000000,
 	DISPATCH_INVOKE_AUTORELEASE_NEVER		= 0x02000000,
 #define _DISPATCH_INVOKE_AUTORELEASE_MASK	  0x03000000u
+
+	// @const DISPATCH_INVOKE_DISABLED_NARROWING
+	// Don't check for narrowing during this invoke
+	DISPATCH_INVOKE_DISABLED_NARROWING		= 0x4000000,
 );
 
 DISPATCH_OPTIONS(dispatch_object_flags, unsigned long,
@@ -380,11 +405,11 @@ DISPATCH_OPTIONS(dispatch_object_flags, unsigned long,
 
 	_DISPATCH_OBJECT_CLUSTER        = 0x00000000, // dispatch object cluster
 	_DISPATCH_CONTINUATION_TYPE		= 0x00000000, // meta-type for continuations
-	_DISPATCH_SWIFT_JOB_TYPE		= 0x00000001, // Swift runtime ABI
+	_DISPATCH_SWIFT_JOB_TYPE		= 0x00000001, // meta-type for swift jobs
 	_DISPATCH_SEMAPHORE_TYPE		= 0x00000002, // meta-type for semaphores
 	_DISPATCH_NODE_TYPE				= 0x00000003, // meta-type for data node
 	_DISPATCH_IO_TYPE				= 0x00000004, // meta-type for io channels
-	_DISPATCH_OPERATION_TYPE		= 0x00000005, // meta-type for operations
+	_DISPATCH_OPERATION_TYPE		= 0x00000005, // meta-type for io operations
 	_DISPATCH_DISK_TYPE				= 0x00000006, // meta-type for io disks
 
 	_DISPATCH_QUEUE_CLUSTER         = 0x00000010, // dispatch queue cluster
@@ -414,6 +439,8 @@ DISPATCH_OPTIONS(dispatch_object_flags, unsigned long,
 	DISPATCH_OPERATION_TYPE				= DISPATCH_OBJECT_SUBTYPE(0, OPERATION),
 	DISPATCH_DISK_TYPE					= DISPATCH_OBJECT_SUBTYPE(0, DISK),
 
+	DISPATCH_SWIFT_JOB_TYPE				= DISPATCH_OBJECT_SUBTYPE(0, SWIFT_JOB),
+
 	DISPATCH_QUEUE_SERIAL_TYPE			= DISPATCH_OBJECT_SUBTYPE(1, LANE),
 	DISPATCH_QUEUE_CONCURRENT_TYPE		= DISPATCH_OBJECT_SUBTYPE(2, LANE),
 	DISPATCH_QUEUE_GLOBAL_ROOT_TYPE		= DISPATCH_OBJECT_SUBTYPE(3, LANE) |
@@ -428,6 +455,8 @@ DISPATCH_OPTIONS(dispatch_object_flags, unsigned long,
 			_DISPATCH_QUEUE_BASE_TYPEFLAG | _DISPATCH_NO_CONTEXT_TYPEFLAG,
 	DISPATCH_QUEUE_NETWORK_EVENT_TYPE	= DISPATCH_OBJECT_SUBTYPE(8, LANE) |
 			_DISPATCH_QUEUE_BASE_TYPEFLAG,
+	DISPATCH_QUEUE_COOPERATIVE_ROOT_TYPE= DISPATCH_OBJECT_SUBTYPE(9, LANE) |
+			_DISPATCH_QUEUE_ROOT_TYPEFLAG | _DISPATCH_NO_CONTEXT_TYPEFLAG,
 
 	DISPATCH_WORKLOOP_TYPE				= DISPATCH_OBJECT_SUBTYPE(0, WORKLOOP) |
 			_DISPATCH_QUEUE_BASE_TYPEFLAG,
@@ -463,10 +492,14 @@ typedef struct _os_object_s {
 	do_xref_cnt)
 #endif
 
-#define _DISPATCH_OBJECT_HEADER(x) \
+#define _DISPATCH_OBJECT_HEADER_INTERNAL(x) \
 	struct _os_object_s _as_os_obj[0]; \
 	OS_OBJECT_STRUCT_HEADER(dispatch_##x); \
-	struct dispatch_##x##_s *volatile do_next; \
+	struct dispatch_##x##_s *volatile do_next;
+
+
+#define _DISPATCH_OBJECT_HEADER(x) \
+	_DISPATCH_OBJECT_HEADER_INTERNAL(x) \
 	struct dispatch_queue_s *do_targetq; \
 	void *do_ctxt; \
 	union { \
@@ -499,6 +532,7 @@ DISPATCH_COLD
 size_t _dispatch_object_debug_attr(dispatch_object_t dou, char* buf,
 		size_t bufsiz);
 void *_dispatch_object_alloc(const void *vtable, size_t size);
+void *_dispatch_object_alloc_bridged(const void *vtable, size_t size);
 void _dispatch_object_finalize(dispatch_object_t dou);
 void _dispatch_object_dealloc(dispatch_object_t dou);
 void _dispatch_xref_dispose(dispatch_object_t dou);
@@ -591,33 +625,32 @@ size_t _dispatch_objc_debug(dispatch_object_t dou, char* buf, size_t bufsiz);
 /*
  * Low level _os_atomic_refcnt_* actions
  *
- * _os_atomic_refcnt_inc2o(o, f):
+ * _os_atomic_refcnt_inc(o, f):
  *   performs a refcount increment and returns the new refcount value
  *
- * _os_atomic_refcnt_dec2o(o, f):
+ * _os_atomic_refcnt_dec(o, f):
  *   performs a refcount decrement and returns the new refcount value
  *
- * _os_atomic_refcnt_dispose_barrier2o(o, f):
+ * _os_atomic_refcnt_dispose_barrier(o, f):
  *   a barrier to perform prior to tearing down an object when the refcount
  *   reached -1.
  */
-#define _os_atomic_refcnt_perform2o(o, f, op, n, m)   ({ \
-		__typeof__(o) _o = (o); \
-		int _ref_cnt = _o->f; \
+#define _os_atomic_refcnt_perform(o, op, n, m)   ({ \
+		int _ref_cnt = os_atomic_load(o, relaxed); \
 		if (likely(_ref_cnt != _OS_OBJECT_GLOBAL_REFCNT)) { \
-			_ref_cnt = os_atomic_##op##2o(_o, f, n, m); \
+			_ref_cnt = os_atomic_##op(o, n, m); \
 		} \
 		_ref_cnt; \
 	})
 
-#define _os_atomic_refcnt_add_orig2o(o, m, n) \
-		_os_atomic_refcnt_perform2o(o, m, add_orig, n, relaxed)
+#define _os_atomic_refcnt_add_orig(o, n) \
+		_os_atomic_refcnt_perform(o, add_orig, n, relaxed)
 
-#define _os_atomic_refcnt_sub2o(o, m, n) \
-		_os_atomic_refcnt_perform2o(o, m, sub, n, release)
+#define _os_atomic_refcnt_sub(o, n) \
+		_os_atomic_refcnt_perform(o, sub, n, release)
 
-#define _os_atomic_refcnt_dispose_barrier2o(o, m) \
-		(void)os_atomic_load2o(o, m, acquire)
+#define _os_atomic_refcnt_dispose_barrier(o) \
+		(void)os_atomic_load(o, acquire)
 
 
 /*
@@ -637,22 +670,22 @@ size_t _dispatch_objc_debug(dispatch_object_t dou, char* buf, size_t bufsiz);
  *
  */
 #define _os_object_xrefcnt_inc_orig(o) \
-		_os_atomic_refcnt_add_orig2o(o, os_obj_xref_cnt, 1)
+		_os_atomic_refcnt_add_orig(&o->os_obj_xref_cnt, 1)
 
 #define _os_object_xrefcnt_dec(o) \
-		_os_atomic_refcnt_sub2o(o, os_obj_xref_cnt, 1)
+		_os_atomic_refcnt_sub(&o->os_obj_xref_cnt, 1)
 
 #define _os_object_xrefcnt_dispose_barrier(o) \
-		_os_atomic_refcnt_dispose_barrier2o(o, os_obj_xref_cnt)
+		_os_atomic_refcnt_dispose_barrier(&o->os_obj_xref_cnt)
 
 #define _os_object_refcnt_add_orig(o, n) \
-		_os_atomic_refcnt_add_orig2o(o, os_obj_ref_cnt, n)
+		_os_atomic_refcnt_add_orig(&o->os_obj_ref_cnt, n)
 
 #define _os_object_refcnt_sub(o, n) \
-		_os_atomic_refcnt_sub2o(o, os_obj_ref_cnt, n)
+		_os_atomic_refcnt_sub(&o->os_obj_ref_cnt, n)
 
 #define _os_object_refcnt_dispose_barrier(o) \
-		_os_atomic_refcnt_dispose_barrier2o(o, os_obj_ref_cnt)
+		_os_atomic_refcnt_dispose_barrier(&o->os_obj_ref_cnt)
 
 void _os_object_atfork_child(void);
 void _os_object_atfork_parent(void);

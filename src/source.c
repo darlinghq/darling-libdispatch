@@ -60,6 +60,12 @@ dispatch_source_create(dispatch_source_type_t dst, uintptr_t handle,
 	if (unlikely(!dq)) {
 		dq = _dispatch_get_default_queue(true);
 	} else {
+		// Should match up with conditions checked in
+		// dispatch_object_supported_on_cooperative_queue()
+		if (_dispatch_queue_is_cooperative(dq) && !dr->du_is_timer) {
+			DISPATCH_CLIENT_CRASH(ds, "Cannot target source to the cooperative root queue - not implemented");
+		}
+
 		_dispatch_retain((dispatch_queue_t _Nonnull)dq);
 	}
 	ds->do_targetq = dq;
@@ -68,6 +74,12 @@ dispatch_source_create(dispatch_source_type_t dst, uintptr_t handle,
 	}
 	_dispatch_object_debug(ds, "%s", __func__);
 	return ds;
+}
+
+bool
+_dispatch_source_is_timer(dispatch_source_t ds)
+{
+	return ds->ds_refs->du_is_timer;
 }
 
 void
@@ -79,9 +91,14 @@ _dispatch_source_dispose(dispatch_source_t ds, bool *allow_free)
 	_dispatch_source_handler_free(ds->ds_refs, DS_REGISTN_HANDLER);
 	_dispatch_source_handler_free(ds->ds_refs, DS_EVENT_HANDLER);
 	_dispatch_source_handler_free(ds->ds_refs, DS_CANCEL_HANDLER);
-	_dispatch_unote_dispose(ds->ds_refs);
-	ds->ds_refs = NULL;
 	_dispatch_lane_class_dispose(ds, allow_free);
+}
+
+void
+_dispatch_source_dealloc(dispatch_object_t dou)
+{
+	_dispatch_unote_dealloc(dou._ds->ds_refs);
+	_dispatch_object_dealloc(dou);
 }
 
 void
@@ -99,7 +116,7 @@ _dispatch_source_xref_dispose(dispatch_source_t ds)
 intptr_t
 dispatch_source_testcancel(dispatch_source_t ds)
 {
-	return (bool)(ds->dq_atomic_flags & DSF_CANCELED);
+	return (bool)(os_atomic_load(&ds->dq_atomic_flags, acquire) & DSF_CANCELED);
 }
 
 uintptr_t
@@ -158,7 +175,7 @@ dispatch_source_get_data(dispatch_source_t ds)
 	}
 #endif
 #endif // DISPATCH_USE_MEMORYSTATUS
-	uint64_t value = os_atomic_load2o(dr, ds_data, relaxed);
+	uint64_t value = os_atomic_load(&dr->ds_data, relaxed);
 	return (unsigned long)(dr->du_has_extended_status ?
 			DISPATCH_SOURCE_GET_DATA(value) : value);
 }
@@ -208,13 +225,13 @@ dispatch_source_merge_data(dispatch_source_t ds, uintptr_t val)
 
 	switch (dr->du_filter) {
 	case DISPATCH_EVFILT_CUSTOM_ADD:
-		os_atomic_add2o(dr, ds_pending_data, val, relaxed);
+		os_atomic_add(&dr->ds_pending_data, val, relaxed);
 		break;
 	case DISPATCH_EVFILT_CUSTOM_OR:
-		os_atomic_or2o(dr, ds_pending_data, val, relaxed);
+		os_atomic_or(&dr->ds_pending_data, val, relaxed);
 		break;
 	case DISPATCH_EVFILT_CUSTOM_REPLACE:
-		os_atomic_store2o(dr, ds_pending_data, val, relaxed);
+		os_atomic_store(&dr->ds_pending_data, val, relaxed);
 		break;
 	default:
 		DISPATCH_CLIENT_CRASH(dr->du_filter, "Invalid source type");
@@ -422,7 +439,7 @@ dispatch_source_set_registration_handler_f(dispatch_source_t ds,
 bool
 _dispatch_source_will_reenable_kevent_4NW(dispatch_source_t ds)
 {
-	uint64_t dq_state = os_atomic_load2o(ds, dq_state, relaxed);
+	uint64_t dq_state = os_atomic_load(&ds->dq_state, relaxed);
 
 	if (unlikely(!_dq_state_drain_locked_by_self(dq_state))) {
 		DISPATCH_CLIENT_CRASH(0, "_dispatch_source_will_reenable_kevent_4NW "
@@ -441,7 +458,10 @@ _dispatch_source_registration_callout(dispatch_source_t ds, dispatch_queue_t cq,
 	dc = _dispatch_source_handler_take(ds->ds_refs, DS_REGISTN_HANDLER);
 	if (ds->dq_atomic_flags & (DSF_CANCELED | DQF_RELEASED)) {
 		// no registration callout if source is canceled rdar://problem/8955246
-		return _dispatch_source_handler_dispose(dc);
+		dispatch_invoke_with_autoreleasepool(flags, {
+			_dispatch_source_handler_dispose(dc);
+		});
+		return;
 	}
 	if (dc->dc_flags & DC_FLAG_FETCH_CONTEXT) {
 		dc->dc_ctxt = ds->do_ctxt;
@@ -458,22 +478,38 @@ _dispatch_source_cancel_callout(dispatch_source_t ds, dispatch_queue_t cq,
 	dispatch_source_refs_t dr = ds->ds_refs;
 	dispatch_continuation_t dc;
 
-	dc = _dispatch_source_handler_take(dr, DS_CANCEL_HANDLER);
-	dr->ds_pending_data = 0;
-	dr->ds_data = 0;
-	_dispatch_source_handler_free(dr, DS_EVENT_HANDLER);
-	_dispatch_source_handler_free(dr, DS_REGISTN_HANDLER);
-	if (!dc) {
-		return;
-	}
-	if (!(ds->dq_atomic_flags & DSF_CANCELED)) {
-		return _dispatch_source_handler_dispose(dc);
-	}
-	if (dc->dc_flags & DC_FLAG_FETCH_CONTEXT) {
-		dc->dc_ctxt = ds->do_ctxt;
-	}
-	_dispatch_trace_source_callout_entry(ds, DS_CANCEL_HANDLER, cq, dc);
-	_dispatch_continuation_pop(dc, NULL, flags, cq);
+	dispatch_invoke_with_autoreleasepool(flags, {
+		dc = _dispatch_source_handler_take(dr, DS_CANCEL_HANDLER);
+		dr->ds_pending_data = 0;
+		dr->ds_data = 0;
+		_dispatch_source_handler_free(dr, DS_EVENT_HANDLER);
+		_dispatch_source_handler_free(dr, DS_REGISTN_HANDLER);
+		if (!dc) {
+			/* nothing to do here */
+		} else if (!(ds->dq_atomic_flags & DSF_CANCELED)) {
+			_dispatch_source_handler_dispose(dc);
+		} else {
+			if (dc->dc_flags & DC_FLAG_FETCH_CONTEXT) {
+				dc->dc_ctxt = ds->do_ctxt;
+			}
+			_dispatch_trace_source_callout_entry(ds, DS_CANCEL_HANDLER, cq, dc);
+
+			// rdar://130788727: This acquire barrier pairs with the release in
+			// dispatch_source_cancel to let the cancellation handler observe
+			// writes that the client made before cancelling the source
+			os_atomic_thread_fence(acquire);
+
+			//
+			// Make sure _dispatch_continuation_pop() will not
+			// add its own autoreleasepool since we have one,
+			// and there's magic in objc that makes _one_
+			// autoreleasepool cheap.
+			//
+			flags &= ~DISPATCH_INVOKE_AUTORELEASE_ALWAYS;
+			_dispatch_continuation_pop(dc, NULL, flags, cq);
+		}
+
+	});
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -481,7 +517,7 @@ static inline bool
 _dispatch_source_refs_needs_configuration(dispatch_unote_t du)
 {
 	return du._du->du_is_timer &&
-			os_atomic_load2o(du._dt, dt_pending_config, relaxed);
+			os_atomic_load(&du._dt->dt_pending_config, relaxed);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -491,7 +527,7 @@ _dispatch_source_refs_needs_rearm(dispatch_unote_t du)
 	if (!du._du->du_is_timer) {
 		return _dispatch_unote_needs_rearm(du);
 	}
-	if (os_atomic_load2o(du._dt, dt_pending_config, relaxed)) {
+	if (os_atomic_load(&du._dt->dt_pending_config, relaxed)) {
 		return true;
 	}
 	if (_dispatch_unote_needs_rearm(du)) {
@@ -531,7 +567,7 @@ _dispatch_source_latch_and_call(dispatch_source_t ds, dispatch_queue_t cq,
 {
 	dispatch_source_refs_t dr = ds->ds_refs;
 	dispatch_continuation_t dc = _dispatch_source_get_handler(dr, DS_EVENT_HANDLER);
-	uint64_t prev = os_atomic_xchg2o(dr, ds_pending_data, 0, relaxed);
+	uint64_t prev = os_atomic_xchg(&dr->ds_pending_data, 0, relaxed);
 
 	if (dr->du_is_timer && (dr->du_timer_flags & DISPATCH_TIMER_AFTER)) {
 		_dispatch_trace_item_pop(cq, dc); // see _dispatch_after
@@ -580,7 +616,9 @@ _dispatch_source_latch_and_call(dispatch_source_t ds, dispatch_queue_t cq,
 		}
 		if (dr->du_timer_flags & DISPATCH_TIMER_AFTER) {
 			_dispatch_trace_item_complete(dc); // see _dispatch_after
-			_dispatch_source_handler_free(dr, DS_EVENT_HANDLER);
+			dispatch_invoke_with_autoreleasepool(flags, {
+				_dispatch_source_handler_free(dr, DS_EVENT_HANDLER);
+			});
 			dispatch_release(ds); // dispatch_after sources are one-shot
 		}
 	}
@@ -615,7 +653,7 @@ _dispatch_source_refs_unregister(dispatch_source_t ds, uint32_t options)
 
 	// deferred unregistration
 	dispatch_queue_flags_t oqf, nqf;
-	os_atomic_rmw_loop2o(ds, dq_atomic_flags, oqf, nqf, relaxed, {
+	os_atomic_rmw_loop(&ds->dq_atomic_flags, oqf, nqf, relaxed, {
 		if (oqf & (DSF_NEEDS_EVENT | DSF_DELETED)) {
 			os_atomic_rmw_loop_give_up(break);
 		}
@@ -730,7 +768,7 @@ _dispatch_source_invoke2(dispatch_source_t ds, dispatch_invoke_context_t dic,
 		// Intentionally always drain even when on the manager queue
 		// and not the source's regular target queue: we need to be able
 		// to drain timer setting and the like there.
-		dispatch_with_disabled_narrowing(dic, {
+		dispatch_with_disabled_narrowing(dic, flags, {
 			retq = _dispatch_lane_serial_drain(ds, dic, flags, owned);
 		});
 	}
@@ -792,7 +830,7 @@ _dispatch_source_invoke2(dispatch_source_t ds, dispatch_invoke_context_t dic,
 
 	dqf = _dispatch_queue_atomic_flags(ds);
 	if (!(dqf & (DSF_CANCELED | DQF_RELEASED)) &&
-			os_atomic_load2o(dr, ds_pending_data, relaxed)) {
+			os_atomic_load(&dr->ds_pending_data, relaxed)) {
 		// The source has pending data to deliver via the event handler callback
 		// on the target queue. Some sources need to be rearmed on the kevent
 		// queue after event delivery.
@@ -986,7 +1024,7 @@ _dispatch_source_wakeup(dispatch_source_t ds, dispatch_qos_t qos,
 		// from the target queue
 		tq = DISPATCH_QUEUE_WAKEUP_TARGET;
 	} else if (!(dqf & (DSF_CANCELED | DQF_RELEASED)) &&
-			os_atomic_load2o(dr, ds_pending_data, relaxed)) {
+			os_atomic_load(&dr->ds_pending_data, relaxed)) {
 		// The source has pending data to deliver to the target queue.
 		tq = DISPATCH_QUEUE_WAKEUP_TARGET;
 	} else if ((dqf & (DSF_CANCELED | DQF_RELEASED)) && !(dqf & DSF_DELETED)) {
@@ -1036,7 +1074,10 @@ dispatch_source_cancel(dispatch_source_t ds)
 	// need to therefore retain/release before setting the bit
 	_dispatch_retain_2(ds);
 
-	if (_dispatch_queue_atomic_flags_set_orig(ds, DSF_CANCELED) & DSF_CANCELED){
+	// Set the flag with release to publish other memory writes that the client
+	// could have made and wants visible in the cancellation handler
+	if (_dispatch_queue_atomic_flags_set_orig_release(ds, DSF_CANCELED) &
+			DSF_CANCELED) {
 		_dispatch_release_2_tailcall(ds);
 	} else {
 		dx_wakeup(ds, 0, DISPATCH_WAKEUP_MAKE_DIRTY | DISPATCH_WAKEUP_CONSUME_2);
@@ -1054,7 +1095,7 @@ dispatch_source_cancel_and_wait(dispatch_source_t ds)
 	}
 
 	_dispatch_object_debug(ds, "%s", __func__);
-	os_atomic_rmw_loop2o(ds, dq_atomic_flags, old_dqf, new_dqf, relaxed, {
+	os_atomic_rmw_loop(&ds->dq_atomic_flags, old_dqf, new_dqf, relaxed, {
 		new_dqf = old_dqf | DSF_CANCELED;
 		if (old_dqf & DSF_CANCEL_WAITER) {
 			os_atomic_rmw_loop_give_up(break);
@@ -1083,7 +1124,7 @@ dispatch_source_cancel_and_wait(dispatch_source_t ds)
 			DISPATCH_QUEUE_WIDTH_FULL_BIT | DISPATCH_QUEUE_IN_BARRIER;
 	uint64_t old_state, new_state;
 
-	os_atomic_rmw_loop2o(ds, dq_state, old_state, new_state, seq_cst, {
+	os_atomic_rmw_loop(&ds->dq_state, old_state, new_state, seq_cst, {
 		new_state = old_state;
 		if (likely(_dq_state_is_runnable(old_state) &&
 				!_dq_state_drain_locked(old_state))) {
@@ -1134,7 +1175,7 @@ wakeup:
 	dispatch_queue_flags_t dqf = _dispatch_queue_atomic_flags(ds);
 	while (unlikely(!(dqf & DSF_DELETED))) {
 		if (unlikely(!(dqf & DSF_CANCEL_WAITER))) {
-			if (!os_atomic_cmpxchgv2o(ds, dq_atomic_flags,
+			if (!os_atomic_cmpxchgv(&ds->dq_atomic_flags,
 					dqf, dqf | DSF_CANCEL_WAITER, &dqf, relaxed)) {
 				continue;
 			}
@@ -1176,7 +1217,7 @@ _dispatch_source_merge_evt(dispatch_unote_t du, uint32_t flags,
 		}
 		// if the resource behind the ident vanished, the event handler can't
 		// do anything useful anymore, so do not try to call it at all
-		os_atomic_store2o(du._dr, ds_pending_data, 0, relaxed);
+		os_atomic_store(&du._dr->ds_pending_data, 0, relaxed);
 	}
 
 	_dispatch_debug("kevent-source[%p]: merged kevent[%p]", ds, du._dr);
@@ -1189,26 +1230,13 @@ _dispatch_source_merge_evt(dispatch_unote_t du, uint32_t flags,
 #pragma mark -
 #pragma mark dispatch_source_timer
 
-#define _dispatch_source_timer_telemetry_enabled() false
-
-DISPATCH_NOINLINE
-static void
-_dispatch_source_timer_telemetry_slow(dispatch_source_t ds,
-		dispatch_clock_t clock, struct dispatch_timer_source_s *values)
-{
-	if (_dispatch_trace_timer_configure_enabled()) {
-		_dispatch_trace_timer_configure(ds, clock, values);
-	}
-}
-
 DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_source_timer_telemetry(dispatch_source_t ds, dispatch_clock_t clock,
 		struct dispatch_timer_source_s *values)
 {
-	if (_dispatch_trace_timer_configure_enabled() ||
-			_dispatch_source_timer_telemetry_enabled()) {
-		_dispatch_source_timer_telemetry_slow(ds, clock, values);
+	if (_dispatch_trace_timer_configure_enabled()) {
+		_dispatch_trace_timer_configure(ds, clock, values);
 		__asm__ __volatile__ (""); // prevent tailcall
 	}
 }
@@ -1347,13 +1375,41 @@ dispatch_source_set_timer(dispatch_source_t ds, dispatch_time_t start,
 	}
 
 	_dispatch_source_timer_telemetry(ds, dtc->dtc_clock, &dtc->dtc_timer);
-	dtc = os_atomic_xchg2o(dt, dt_pending_config, dtc, release);
+	dtc = os_atomic_xchg(&dt->dt_pending_config, dtc, release);
 	if (dtc) free(dtc);
 	dx_wakeup(ds, 0, DISPATCH_WAKEUP_MAKE_DIRTY);
 }
 
 #pragma mark -
 #pragma mark dispatch_after
+
+static uint64_t
+_dispatch_after_leeway(uint64_t delta)
+{
+	// <rdar://problem/13447496>
+	uint64_t leeway = 0;
+	pthread_priority_t pp = _dispatch_get_priority();
+
+	// 10% leeway for BG and UT, 6.7% leeway for DEF and IN, 5% leeway for UI and
+	// above
+	switch (_dispatch_qos_from_pp(pp)) {
+	case DISPATCH_QOS_UNSPECIFIED:
+	case DISPATCH_QOS_MAINTENANCE:
+	case DISPATCH_QOS_BACKGROUND:
+	case DISPATCH_QOS_UTILITY:
+		leeway = delta / 10;
+		break;
+	case DISPATCH_QOS_DEFAULT:
+	case DISPATCH_QOS_USER_INITIATED:
+		leeway = delta / 15;
+		break;
+	default:
+		leeway = delta / 20;
+		break;
+	}
+
+	return leeway;
+}
 
 DISPATCH_ALWAYS_INLINE
 static inline void
@@ -1378,7 +1434,7 @@ _dispatch_after(dispatch_time_t when, dispatch_queue_t dq,
 		}
 		return dispatch_async_f(dq, ctxt, handler);
 	}
-	leeway = delta / 10; // <rdar://problem/13447496>
+	leeway = _dispatch_after_leeway(delta);
 
 	if (leeway < NSEC_PER_MSEC) leeway = NSEC_PER_MSEC;
 	if (leeway > 60 * NSEC_PER_SEC) leeway = 60 * NSEC_PER_SEC;
@@ -1396,7 +1452,7 @@ _dispatch_after(dispatch_time_t when, dispatch_queue_t dq,
 	// reference `ds` so that it doesn't show up as a leak
 	dc->dc_data = ds;
 	_dispatch_trace_item_push(dq, dc);
-	os_atomic_store2o(dt, ds_handler[DS_EVENT_HANDLER], dc, relaxed);
+	os_atomic_store(&dt->ds_handler[DS_EVENT_HANDLER], dc, relaxed);
 
 	dispatch_clock_t clock;
 	uint64_t target;

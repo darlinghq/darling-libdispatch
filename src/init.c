@@ -58,6 +58,7 @@ DISPATCH_EXPORT DISPATCH_NOTHROW
 void
 dispatch_atfork_prepare(void)
 {
+	_voucher_atfork_prepare();
 	_os_object_atfork_prepare();
 }
 
@@ -66,6 +67,7 @@ void
 dispatch_atfork_parent(void)
 {
 	_os_object_atfork_parent();
+	_voucher_atfork_parent();
 }
 
 DISPATCH_EXPORT DISPATCH_NOTHROW
@@ -110,9 +112,9 @@ _dispatch_sigmask(void)
 #pragma mark -
 #pragma mark dispatch_globals
 
-DISPATCH_HIDE_SYMBOL(dispatch_assert_queue, 10.12, 10.0, 10.0, 3.0);
-DISPATCH_HIDE_SYMBOL(dispatch_assert_queue_not, 10.12, 10.0, 10.0, 3.0);
-DISPATCH_HIDE_SYMBOL(dispatch_queue_create_with_target, 10.12, 10.0, 10.0, 3.0);
+DISPATCH_HIDE_SYMBOL(dispatch_assert_queue, 10.12, 10.0, 10.0, 3.0, 1.0);
+DISPATCH_HIDE_SYMBOL(dispatch_assert_queue_not, 10.12, 10.0, 10.0, 3.0, 1.0);
+DISPATCH_HIDE_SYMBOL(dispatch_queue_create_with_target, 10.12, 10.0, 10.0, 3.0, 1.0);
 
 #if DISPATCH_COCOA_COMPAT
 void *(*_dispatch_begin_NSAutoReleasePool)(void);
@@ -141,9 +143,13 @@ pthread_key_t dispatch_bcounter_key;
 pthread_key_t dispatch_wlh_key;
 pthread_key_t dispatch_voucher_key;
 pthread_key_t dispatch_deferred_items_key;
+pthread_key_t dispatch_enqueue_key;
+pthread_key_t dispatch_msgv_aux_key;
+pthread_key_t dispatch_set_threadname_key;
+pthread_key_t os_workgroup_join_token_key;
+pthread_key_t os_workgroup_key;
 #endif // !DISPATCH_USE_DIRECT_TSD && !DISPATCH_USE_THREAD_LOCAL_STORAGE
 
-pthread_key_t _os_workgroup_key;
 
 #if VOUCHER_USE_MACH_VOUCHER
 dispatch_once_t _voucher_task_mach_voucher_pred;
@@ -158,11 +164,19 @@ uint64_t _voucher_unique_pid;
 voucher_activity_hooks_t _voucher_libtrace_hooks;
 dispatch_mach_t _voucher_activity_debug_channel;
 #endif
+
+dispatch_once_t _voucher_process_can_use_arbitrary_personas_pred;
+bool _voucher_process_can_use_arbitrary_personas = false;
+
 #if HAVE_PTHREAD_WORKQUEUE_QOS && DISPATCH_DEBUG
 bool _dispatch_set_qos_class_enabled;
 #endif
 #if DISPATCH_USE_KEVENT_WORKQUEUE && DISPATCH_USE_MGR_THREAD
 bool _dispatch_kevent_workqueue_enabled = 1;
+#endif
+
+#if DISPATCH_SUPPORTS_THREAD_BOUND_KQWL
+int _dispatch_thread_bound_kqwl_count = 0;
 #endif
 
 DISPATCH_HW_CONFIG();
@@ -301,10 +315,12 @@ static struct dispatch_pthread_root_queue_context_s
 //         renaming this symbol
 struct dispatch_queue_global_s _dispatch_root_queues[] = {
 #define _DISPATCH_ROOT_QUEUE_IDX(n, flags) \
-		((flags & DISPATCH_PRIORITY_FLAG_OVERCOMMIT) ? \
+		(((flags) & DISPATCH_PRIORITY_FLAG_OVERCOMMIT) ? \
 		DISPATCH_ROOT_QUEUE_IDX_##n##_QOS_OVERCOMMIT : \
-		DISPATCH_ROOT_QUEUE_IDX_##n##_QOS)
-#define _DISPATCH_ROOT_QUEUE_ENTRY(n, flags, ...) \
+		(((flags) & DISPATCH_PRIORITY_FLAG_COOPERATIVE) ? \
+		DISPATCH_ROOT_QUEUE_IDX_##n##_QOS_COOPERATIVE : \
+		DISPATCH_ROOT_QUEUE_IDX_##n##_QOS))
+#define _DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(n, flags, ...) \
 	[_DISPATCH_ROOT_QUEUE_IDX(n, flags)] = { \
 		DISPATCH_GLOBAL_OBJECT_HEADER(queue_global), \
 		.dq_state = DISPATCH_ROOT_QUEUE_STATE_INIT_VALUE, \
@@ -315,56 +331,112 @@ struct dispatch_queue_global_s _dispatch_root_queues[] = {
 				_dispatch_priority_make(DISPATCH_QOS_##n, 0)), \
 		__VA_ARGS__ \
 	}
-	_DISPATCH_ROOT_QUEUE_ENTRY(MAINTENANCE, 0,
+
+#if DISPATCH_USE_COOPERATIVE_WORKQUEUE
+#define _DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(n, flags, ...) \
+	[_DISPATCH_ROOT_QUEUE_IDX(n, flags)] = { \
+		DISPATCH_GLOBAL_OBJECT_HEADER(queue_cooperative), \
+		.dq_state = DISPATCH_ROOT_QUEUE_STATE_INIT_VALUE, \
+		.do_ctxt = NULL, \
+		.dq_atomic_flags = DQF_WIDTH(DISPATCH_QUEUE_WIDTH_POOL), \
+		.dq_priority = flags | ((flags & DISPATCH_PRIORITY_FLAG_FALLBACK) ? \
+				_dispatch_priority_make_fallback(DISPATCH_QOS_##n) : \
+				_dispatch_priority_make(DISPATCH_QOS_##n, 0)), \
+		__VA_ARGS__ \
+	}
+#else /* DISPATCH_USE_COOPERATIVE_WORKQUEUE */
+	/* We initialize the rest of the fields in
+	 * _dispatch_cooperative_root_queue_init_fallback */
+#define _DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(n, flags, ...)  \
+	[_DISPATCH_ROOT_QUEUE_IDX(n, flags)] = { \
+		.do_vtable = DISPATCH_VTABLE(queue_concurrent), \
+		.dq_priority = flags | ((flags & DISPATCH_PRIORITY_FLAG_FALLBACK) ? \
+				_dispatch_priority_make_fallback(DISPATCH_QOS_##n) : \
+				_dispatch_priority_make(DISPATCH_QOS_##n, 0)), \
+		__VA_ARGS__ \
+	}
+#endif /* DISPATCH_USE_COOPERATIVE_WORKQUEUE */
+
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(MAINTENANCE, 0,
 		.dq_label = "com.apple.root.maintenance-qos",
 		.dq_serialnum = 4,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(MAINTENANCE, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(MAINTENANCE, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
 		.dq_label = "com.apple.root.maintenance-qos.overcommit",
 		.dq_serialnum = 5,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(BACKGROUND, 0,
-		.dq_label = "com.apple.root.background-qos",
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(MAINTENANCE, DISPATCH_PRIORITY_FLAG_COOPERATIVE,
+		.dq_label = "com.apple.root.maintenance-qos.cooperative",
 		.dq_serialnum = 6,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(BACKGROUND, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
-		.dq_label = "com.apple.root.background-qos.overcommit",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(BACKGROUND, 0,
+		.dq_label = "com.apple.root.background-qos",
 		.dq_serialnum = 7,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(UTILITY, 0,
-		.dq_label = "com.apple.root.utility-qos",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(BACKGROUND, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+		.dq_label = "com.apple.root.background-qos.overcommit",
 		.dq_serialnum = 8,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(UTILITY, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
-		.dq_label = "com.apple.root.utility-qos.overcommit",
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(BACKGROUND, DISPATCH_PRIORITY_FLAG_COOPERATIVE,
+		.dq_label = "com.apple.root.background-qos.cooperative",
 		.dq_serialnum = 9,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(DEFAULT, DISPATCH_PRIORITY_FLAG_FALLBACK,
-		.dq_label = "com.apple.root.default-qos",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(UTILITY, 0,
+		.dq_label = "com.apple.root.utility-qos",
 		.dq_serialnum = 10,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(DEFAULT,
-			DISPATCH_PRIORITY_FLAG_FALLBACK | DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
-		.dq_label = "com.apple.root.default-qos.overcommit",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(UTILITY, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+		.dq_label = "com.apple.root.utility-qos.overcommit",
 		.dq_serialnum = 11,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(USER_INITIATED, 0,
-		.dq_label = "com.apple.root.user-initiated-qos",
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(UTILITY, DISPATCH_PRIORITY_FLAG_COOPERATIVE,
+		.dq_label = "com.apple.root.utility-qos.cooperative",
 		.dq_serialnum = 12,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(USER_INITIATED, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
-		.dq_label = "com.apple.root.user-initiated-qos.overcommit",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(DEFAULT, DISPATCH_PRIORITY_FLAG_FALLBACK,
+		.dq_label = "com.apple.root.default-qos",
 		.dq_serialnum = 13,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(USER_INTERACTIVE, 0,
-		.dq_label = "com.apple.root.user-interactive-qos",
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(DEFAULT,
+			DISPATCH_PRIORITY_FLAG_FALLBACK | DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+		.dq_label = "com.apple.root.default-qos.overcommit",
 		.dq_serialnum = 14,
 	),
-	_DISPATCH_ROOT_QUEUE_ENTRY(USER_INTERACTIVE, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
-		.dq_label = "com.apple.root.user-interactive-qos.overcommit",
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(DEFAULT,
+		DISPATCH_PRIORITY_FLAG_COOPERATIVE | DISPATCH_PRIORITY_FLAG_FALLBACK,
+		.dq_label = "com.apple.root.default-qos.cooperative",
 		.dq_serialnum = 15,
 	),
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(USER_INITIATED, 0,
+		.dq_label = "com.apple.root.user-initiated-qos",
+		.dq_serialnum = 16,
+	),
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(USER_INITIATED, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+		.dq_label = "com.apple.root.user-initiated-qos.overcommit",
+		.dq_serialnum = 17,
+	),
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(USER_INITIATED, DISPATCH_PRIORITY_FLAG_COOPERATIVE,
+		.dq_label = "com.apple.root.user-initiated-qos.cooperative",
+		.dq_serialnum = 18,
+	),
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(USER_INTERACTIVE, 0,
+		.dq_label = "com.apple.root.user-interactive-qos",
+		.dq_serialnum = 19,
+	),
+	_DISPATCH_GLOBAL_ROOT_QUEUE_ENTRY(USER_INTERACTIVE, DISPATCH_PRIORITY_FLAG_OVERCOMMIT,
+		.dq_label = "com.apple.root.user-interactive-qos.overcommit",
+		.dq_serialnum = 20,
+	),
+	_DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(USER_INTERACTIVE, DISPATCH_PRIORITY_FLAG_COOPERATIVE,
+		.dq_label = "com.apple.root.user-interactive-qos.cooperative",
+		.dq_serialnum = 21,
+	),
 };
+
+__dispatch_is_array(_dispatch_root_queues);
+_Static_assert(sizeof(_dispatch_root_queues) ==
+		sizeof(struct dispatch_queue_global_s) * DISPATCH_ROOT_QUEUE_COUNT,
+		"_dispatch_root_queues array size mismatch");
 
 const struct dispatch_queue_global_s _dispatch_custom_workloop_root_queue = {
 	DISPATCH_GLOBAL_OBJECT_HEADER(queue_global),
@@ -378,32 +450,21 @@ const struct dispatch_queue_global_s _dispatch_custom_workloop_root_queue = {
 	.dgq_thread_pool_size = 1,
 };
 
+const struct dispatch_queue_global_s _dispatch_custom_workloop_overcommit_root_queue = {
+	DISPATCH_GLOBAL_OBJECT_HEADER(queue_global),
+	.dq_state = DISPATCH_ROOT_QUEUE_STATE_INIT_VALUE,
+	.do_ctxt = NULL,
+	.dq_label = "com.apple.root.workloop-custom.overcommit",
+	.dq_atomic_flags = DQF_WIDTH(DISPATCH_QUEUE_WIDTH_POOL),
+	.dq_priority = DISPATCH_PRIORITY_FLAG_OVERCOMMIT |
+			_dispatch_priority_make_fallback(DISPATCH_QOS_DEFAULT) |
+			DISPATCH_PRIORITY_SATURATED_OVERRIDE,
+	.dq_serialnum = DISPATCH_QUEUE_SERIAL_NUMBER_WLF,
+	.dgq_thread_pool_size = 1,
+};
+
 unsigned long volatile _dispatch_queue_serial_numbers =
 		DISPATCH_QUEUE_SERIAL_NUMBER_INIT;
-
-
-dispatch_queue_global_t
-dispatch_get_global_queue(intptr_t priority, uintptr_t flags)
-{
-	dispatch_assert(countof(_dispatch_root_queues) ==
-			DISPATCH_ROOT_QUEUE_COUNT);
-
-	if (flags & ~(unsigned long)DISPATCH_QUEUE_OVERCOMMIT) {
-		return DISPATCH_BAD_INPUT;
-	}
-	dispatch_qos_t qos = _dispatch_qos_from_queue_priority(priority);
-#if !HAVE_PTHREAD_WORKQUEUE_QOS
-	if (qos == QOS_CLASS_MAINTENANCE) {
-		qos = DISPATCH_QOS_BACKGROUND;
-	} else if (qos == QOS_CLASS_USER_INTERACTIVE) {
-		qos = DISPATCH_QOS_USER_INITIATED;
-	}
-#endif
-	if (qos == DISPATCH_QOS_UNSPECIFIED) {
-		return DISPATCH_BAD_INPUT;
-	}
-	return _dispatch_get_root_queue(qos, flags & DISPATCH_QUEUE_OVERCOMMIT);
-}
 
 dispatch_queue_t
 dispatch_get_current_queue(void)
@@ -596,6 +657,7 @@ _dispatch_object_no_invoke(dispatch_object_t dou,
 DISPATCH_VTABLE_INSTANCE(semaphore,
 	.do_type        = DISPATCH_SEMAPHORE_TYPE,
 	.do_dispose     = _dispatch_semaphore_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_semaphore_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -603,6 +665,7 @@ DISPATCH_VTABLE_INSTANCE(semaphore,
 DISPATCH_VTABLE_INSTANCE(group,
 	.do_type        = DISPATCH_GROUP_TYPE,
 	.do_dispose     = _dispatch_group_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_group_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -611,6 +674,7 @@ DISPATCH_VTABLE_INSTANCE(group,
 DISPATCH_VTABLE_INSTANCE(data,
 	.do_type        = DISPATCH_DATA_TYPE,
 	.do_dispose     = _dispatch_data_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_data_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -619,6 +683,7 @@ DISPATCH_VTABLE_INSTANCE(data,
 DISPATCH_VTABLE_INSTANCE(queue_attr,
 	.do_type        = DISPATCH_QUEUE_ATTR_TYPE,
 	.do_dispose     = _dispatch_object_no_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_object_missing_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -627,6 +692,7 @@ DISPATCH_VTABLE_INSTANCE(queue_attr,
 DISPATCH_VTABLE_INSTANCE(mach_msg,
 	.do_type        = DISPATCH_MACH_MSG_TYPE,
 	.do_dispose     = _dispatch_mach_msg_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_mach_msg_debug,
 	.do_invoke      = _dispatch_mach_msg_invoke,
 );
@@ -635,6 +701,7 @@ DISPATCH_VTABLE_INSTANCE(mach_msg,
 DISPATCH_VTABLE_INSTANCE(io,
 	.do_type        = DISPATCH_IO_TYPE,
 	.do_dispose     = _dispatch_io_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_io_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -642,6 +709,7 @@ DISPATCH_VTABLE_INSTANCE(io,
 DISPATCH_VTABLE_INSTANCE(operation,
 	.do_type        = DISPATCH_OPERATION_TYPE,
 	.do_dispose     = _dispatch_operation_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_operation_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -649,6 +717,7 @@ DISPATCH_VTABLE_INSTANCE(operation,
 DISPATCH_VTABLE_INSTANCE(disk,
 	.do_type        = DISPATCH_DISK_TYPE,
 	.do_dispose     = _dispatch_disk_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_object_missing_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 );
@@ -668,6 +737,7 @@ DISPATCH_VTABLE_INSTANCE(queue,
 	// This is the base class for queues, no objects of this type are made
 	.do_type        = _DISPATCH_QUEUE_CLUSTER,
 	.do_dispose     = _dispatch_object_no_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 
@@ -677,6 +747,7 @@ DISPATCH_VTABLE_INSTANCE(queue,
 DISPATCH_VTABLE_INSTANCE(workloop,
 	.do_type        = DISPATCH_WORKLOOP_TYPE,
 	.do_dispose     = _dispatch_workloop_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_workloop_invoke,
 
@@ -685,9 +756,22 @@ DISPATCH_VTABLE_INSTANCE(workloop,
 	.dq_push        = _dispatch_workloop_push,
 );
 
+DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_serial_executor, lane,
+	.do_type        = DISPATCH_QUEUE_SERIAL_TYPE,
+	.do_dispose     = _dispatch_lane_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
+	.do_debug       = _dispatch_queue_debug,
+	.do_invoke      = _dispatch_lane_invoke,
+
+	.dq_activate    = _dispatch_lane_activate,
+	.dq_wakeup      = _dispatch_lane_wakeup,
+	.dq_push        = _dispatch_lane_push,
+);
+
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_serial, lane,
 	.do_type        = DISPATCH_QUEUE_SERIAL_TYPE,
 	.do_dispose     = _dispatch_lane_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_lane_invoke,
 
@@ -699,6 +783,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_serial, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_concurrent, lane,
 	.do_type        = DISPATCH_QUEUE_CONCURRENT_TYPE,
 	.do_dispose     = _dispatch_lane_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_lane_invoke,
 
@@ -710,6 +795,19 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_concurrent, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_global, lane,
 	.do_type        = DISPATCH_QUEUE_GLOBAL_ROOT_TYPE,
 	.do_dispose     = _dispatch_object_no_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
+	.do_debug       = _dispatch_queue_debug,
+	.do_invoke      = _dispatch_object_no_invoke,
+
+	.dq_activate    = _dispatch_queue_no_activate,
+	.dq_wakeup      = _dispatch_root_queue_wakeup,
+	.dq_push        = _dispatch_root_queue_push,
+);
+
+DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_cooperative, lane,
+	.do_type        = DISPATCH_QUEUE_COOPERATIVE_ROOT_TYPE,
+	.do_dispose     = _dispatch_object_no_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 
@@ -722,6 +820,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_global, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_pthread_root, lane,
 	.do_type        = DISPATCH_QUEUE_PTHREAD_ROOT_TYPE,
 	.do_dispose     = _dispatch_pthread_root_queue_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_object_no_invoke,
 
@@ -734,6 +833,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_pthread_root, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_mgr, lane,
 	.do_type        = DISPATCH_QUEUE_MGR_TYPE,
 	.do_dispose     = _dispatch_object_no_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 #if DISPATCH_USE_MGR_THREAD
 	.do_invoke      = _dispatch_mgr_thread,
@@ -749,6 +849,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_mgr, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_main, lane,
 	.do_type        = DISPATCH_QUEUE_MAIN_TYPE,
 	.do_dispose     = _dispatch_lane_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_lane_invoke,
 
@@ -761,6 +862,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_main, lane,
 DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_runloop, lane,
 	.do_type        = DISPATCH_QUEUE_RUNLOOP_TYPE,
 	.do_dispose     = _dispatch_runloop_queue_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_queue_debug,
 	.do_invoke      = _dispatch_lane_invoke,
 
@@ -773,6 +875,7 @@ DISPATCH_VTABLE_SUBCLASS_INSTANCE(queue_runloop, lane,
 DISPATCH_VTABLE_INSTANCE(source,
 	.do_type        = DISPATCH_SOURCE_KEVENT_TYPE,
 	.do_dispose     = _dispatch_source_dispose,
+	.do_dealloc     = _dispatch_source_dealloc,
 	.do_debug       = _dispatch_source_debug,
 	.do_invoke      = _dispatch_source_invoke,
 
@@ -784,6 +887,7 @@ DISPATCH_VTABLE_INSTANCE(source,
 DISPATCH_VTABLE_INSTANCE(channel,
 	.do_type        = DISPATCH_CHANNEL_TYPE,
 	.do_dispose     = _dispatch_channel_dispose,
+	.do_dealloc     = _dispatch_object_dealloc,
 	.do_debug       = _dispatch_channel_debug,
 	.do_invoke      = _dispatch_channel_invoke,
 
@@ -796,6 +900,7 @@ DISPATCH_VTABLE_INSTANCE(channel,
 DISPATCH_VTABLE_INSTANCE(mach,
 	.do_type        = DISPATCH_MACH_CHANNEL_TYPE,
 	.do_dispose     = _dispatch_mach_dispose,
+	.do_dealloc     = _dispatch_mach_dealloc,
 	.do_debug       = _dispatch_mach_debug,
 	.do_invoke      = _dispatch_mach_invoke,
 
@@ -906,8 +1011,7 @@ _dispatch_get_build(void)
 	return _dispatch_build;
 }
 
-#define _dispatch_bug_log_is_repeated() ({ \
-		static void *last_seen; \
+#define _dispatch_bug_log_is_repeated(last_seen) ({ \
 		void *previous = last_seen; \
 		last_seen =__builtin_return_address(0); \
 		last_seen == previous; \
@@ -940,8 +1044,8 @@ _dispatch_fault(const char *reason, const char *fmt, ...)
 #define _dispatch_fault(reason, fmt, ...)
 #endif // HAVE_OS_FAULT_WITH_PAYLOAD
 
-#define _dispatch_log_fault(reason, fmt, ...)  ({ \
-		if (!_dispatch_bug_log_is_repeated()) { \
+#define _dispatch_log_fault(last_seen, reason, fmt, ...)  ({ \
+		if (!_dispatch_bug_log_is_repeated(last_seen)) { \
 			_dispatch_log(fmt, ##__VA_ARGS__); \
 			_dispatch_fault(reason, fmt, ##__VA_ARGS__); \
 			if (_dispatch_mode & DISPATCH_MODE_STRICT) { \
@@ -955,7 +1059,8 @@ _dispatch_bug(size_t line, long val)
 {
 	dispatch_once_f(&_dispatch_build_pred, NULL, _dispatch_build_init);
 
-	if (_dispatch_bug_log_is_repeated()) return;
+	static void *db_last_seen;
+	if (_dispatch_bug_log_is_repeated(db_last_seen)) return;
 
 	_dispatch_log("BUG in libdispatch: %s - %lu - 0x%lx",
 			_dispatch_build, (unsigned long)line, val);
@@ -965,7 +1070,9 @@ _dispatch_bug(size_t line, long val)
 void
 _dispatch_bug_mach_client(const char *msg, mach_msg_return_t kr)
 {
-	_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_mach_client",
+	static void *dbmc_last_seen;
+	_dispatch_log_fault(dbmc_last_seen,
+			"LIBDISPATCH_STRICT: _dispatch_bug_mach_client",
 			"BUG in libdispatch client: %s %s - 0x%x", msg,
 			mach_error_string(kr), kr);
 }
@@ -1011,18 +1118,24 @@ _dispatch_bug_kevent_client(const char *msg, const char *filter,
 	}
 
 	if (operation && err) {
-		_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
+		static void *dbkc_last_seen_1;
+		_dispatch_log_fault(dbkc_last_seen_1,
+				"LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
 				"BUG in libdispatch client: %s %s: \"%s\" - 0x%x "
 				"{ 0x%"PRIx64"[%s], ident: %"PRId64" / 0x%"PRIx64", handler: %p }",
 				msg, operation, strerror(err), err,
 				udata, filter, ident, ident, func);
 	} else if (operation) {
-		_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
+		static void *dbkc_last_seen_2;
+		_dispatch_log_fault(dbkc_last_seen_2,
+				"LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
 				"BUG in libdispatch client: %s %s"
 				"{ 0x%"PRIx64"[%s], ident: %"PRId64" / 0x%"PRIx64", handler: %p }",
 				msg, operation, udata, filter, ident, ident, func);
 	} else {
-		_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
+		static void *dbkc_last_seen_3;
+		_dispatch_log_fault(dbkc_last_seen_3,
+				"LIBDISPATCH_STRICT: _dispatch_bug_kevent_client",
 				"BUG in libdispatch: %s: \"%s\" - 0x%x"
 				"{ 0x%"PRIx64"[%s], ident: %"PRId64" / 0x%"PRIx64", handler: %p }",
 				msg, strerror(err), err, udata, filter, ident, ident, func);
@@ -1038,7 +1151,9 @@ _dispatch_bug_kevent_client(const char *msg, const char *filter,
 void
 _dispatch_bug_kevent_vanished(dispatch_unote_t du)
 {
-	_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_vanished",
+	static void *dbkv_last_seen;
+	_dispatch_log_fault(dbkv_last_seen,
+			"LIBDISPATCH_STRICT: _dispatch_bug_kevent_vanished",
 			"BUG in libdispatch client: %s, monitored resource vanished before "
 			"the source cancel handler was invoked",
 			dux_type(du._du)->dst_kind);
@@ -1065,7 +1180,9 @@ _dispatch_bug_kevent_vanished(dispatch_unote_t du)
 		break;
 #endif // MACH
 	}
-	_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_vanished",
+	static void *dbkv_last_seen;
+	_dispatch_log_fault(dbkv_last_seen,
+			"LIBDISPATCH_STRICT: _dispatch_bug_kevent_vanished",
 			"BUG in libdispatch client: %s, monitored resource vanished before "
 			"the source cancel handler was invoked "
 #if !defined(_WIN32)
@@ -1084,7 +1201,9 @@ DISPATCH_NOINLINE DISPATCH_WEAK
 void
 _dispatch_bug_deprecated(const char *msg)
 {
-	_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_deprecated",
+	static void *dbd_last_seen;
+	_dispatch_log_fault(dbd_last_seen,
+			"LIBDISPATCH_STRICT: _dispatch_bug_deprecated",
 			"DEPRECATED USE in libdispatch client: %s; "
 			"set a breakpoint on _dispatch_bug_deprecated to debug", msg);
 }
@@ -1405,6 +1524,18 @@ _dispatch_temporary_resource_shortage(void)
 	__asm__ __volatile__("");  // prevent tailcall
 }
 
+#if defined(_MALLOC_TYPE_ENABLED) && _MALLOC_TYPE_ENABLED
+void *
+_dispatch_calloc_typed(size_t num_items, size_t size, malloc_type_id_t type_id)
+{
+	void *buf;
+	while (unlikely(!(buf = malloc_type_calloc(num_items, size, type_id)))) {
+		_dispatch_temporary_resource_shortage();
+	}
+	return buf;
+}
+#endif // defined(_MALLOC_TYPE_ENABLED) && _MALLOC_TYPE_ENABLED
+
 void *
 _dispatch_calloc(size_t num_items, size_t size)
 {
@@ -1541,6 +1672,20 @@ _dispatch_client_callout4(void *ctxt, dispatch_mach_reason_t reason,
 }
 #endif // HAVE_MACH
 
+#undef _dispatch_client_callout3_a
+DISPATCH_NOINLINE
+void
+_dispatch_client_callout3_a(void *ctxt, size_t i, size_t w, dispatch_apply_attr_function_t f)
+{
+	_dispatch_get_tsd_base();
+	void *u = _dispatch_get_unwind_tsd();
+	if (likely(!u)) return f(ctxt, i, w);
+	_dispatch_set_unwind_tsd(NULL);
+	f(ctxt, i, w);
+	_dispatch_free_unwind_tsd();
+	_dispatch_set_unwind_tsd(u);
+}
+
 #endif // DISPATCH_USE_CLIENT_CALLOUT
 
 #pragma mark -
@@ -1556,15 +1701,31 @@ _os_object_init(void)
 	return;
 }
 
-inline _os_object_t
-_os_object_alloc_realized(const void *cls, size_t size)
+static inline _os_object_t
+_os_objc_alloc(const void *cls, size_t size)
 {
+	dispatch_assert(size >= sizeof(((_os_object_t)NULL)->os_obj_isa));
 	_os_object_t obj;
-	dispatch_assert(size >= sizeof(struct _os_object_s));
 	while (unlikely(!(obj = calloc(1u, size)))) {
 		_dispatch_temporary_resource_shortage();
 	}
 	obj->os_obj_isa = cls;
+	return obj;
+}
+
+inline _os_object_t
+_os_object_alloc_bridged(const void *cls, size_t size)
+{
+	return _os_objc_alloc(cls, size);
+}
+
+inline _os_object_t
+_os_object_alloc_realized(const void *cls, size_t size)
+{
+	dispatch_assert(size >= sizeof(struct _os_object_s));
+	_os_object_t obj = _os_objc_alloc(cls, size);
+	obj->os_obj_ref_cnt = 1;
+	obj->os_obj_xref_cnt = 1;
 	return obj;
 }
 

@@ -32,12 +32,12 @@
 #include <dispatch/base.h> // for HeaderDoc
 #endif
 
-__BEGIN_DECLS
-
 #define DISPATCH_MACH_SPI_VERSION 20200229
 
 #include <mach/mach.h>
 #include <mach/message.h>
+
+__BEGIN_DECLS
 
 DISPATCH_ASSUME_NONNULL_BEGIN
 
@@ -193,7 +193,7 @@ DISPATCH_DECL(dispatch_mach_msg);
  * @const DISPATCH_MACH_MSG_DESTRUCTOR_FREE
  * Message buffer will be deallocated with free(3).
  *
- * @const DISPATCH_MACH_MSG_DESTRUCTOR_FREE
+ * @const DISPATCH_MACH_MSG_DESTRUCTOR_VM_DEALLOCATE
  * Message buffer will be deallocated with vm_deallocate.
  */
 DISPATCH_ENUM(dispatch_mach_msg_destructor, unsigned int,
@@ -289,6 +289,8 @@ typedef void (^dispatch_mach_handler_t)(dispatch_mach_reason_t reason,
  *
  * @param handler
  * The handler block to submit when a message has been sent or received.
+ * This block will be retained by the channel object and released only when the
+ * last reference to the created `dispatch_mach_t` channel is released.
  *
  * @result
  * The newly created dispatch mach channel.

@@ -734,7 +734,7 @@ static void
 _dispatch_io_stop(dispatch_io_t channel)
 {
 	_dispatch_io_channel_debug("stop", channel);
-	(void)os_atomic_or2o(channel, atomic_flags, DIO_STOPPED, relaxed);
+	(void)os_atomic_or(&channel->atomic_flags, DIO_STOPPED, relaxed);
 	_dispatch_retain(channel);
 	dispatch_async(channel->queue, ^{
 		dispatch_async(channel->barrier_queue, ^{
@@ -793,7 +793,7 @@ dispatch_io_close(dispatch_io_t channel, unsigned long flags)
 			_dispatch_object_debug(channel, "%s", __func__);
 			_dispatch_io_channel_debug("close", channel);
 			if (!(channel->atomic_flags & (DIO_CLOSED|DIO_STOPPED))) {
-				(void)os_atomic_or2o(channel, atomic_flags, DIO_CLOSED,
+				(void)os_atomic_or(&channel->atomic_flags, DIO_CLOSED,
 						relaxed);
 				dispatch_fd_entry_t fd_entry = channel->fd_entry;
 				if (fd_entry) {
@@ -1091,7 +1091,7 @@ _dispatch_operation_create(dispatch_op_direction_t direction,
 			sizeof(struct dispatch_operation_s));
 	_dispatch_io_channel_debug("operation create: %p", channel, op);
 	op->do_next = DISPATCH_OBJECT_LISTLESS;
-	op->do_xref_cnt = -1; // operation object is not exposed externally
+	op->do_xref_cnt = 0; // operation object is not exposed externally
 	op->op_q = dispatch_queue_create_with_target("com.apple.libdispatch-io.opq",
 			NULL, queue);
 	op->active = false;
@@ -1657,10 +1657,10 @@ open:
 		if (err == EINTR) {
 			goto open;
 		}
-		(void)os_atomic_cmpxchg2o(fd_entry, err, 0, err, relaxed);
+		(void)os_atomic_cmpxchg(&fd_entry->err, 0, err, relaxed);
 		return err;
 	}
-	if (!os_atomic_cmpxchg2o(fd_entry, fd, -1, fd, relaxed)) {
+	if (!os_atomic_cmpxchg(&fd_entry->fd, -1, fd, relaxed)) {
 		// Lost the race with another open
 		_dispatch_fd_entry_guarded_close(fd_entry, fd);
 	} else {
@@ -1769,7 +1769,7 @@ _dispatch_disk_init(dispatch_fd_entry_t fd_entry, dev_t dev)
 			sizeof(struct dispatch_disk_s) +
 			(pending_reqs_depth * sizeof(dispatch_operation_t)));
 	disk->do_next = DISPATCH_OBJECT_LISTLESS;
-	disk->do_xref_cnt = -1;
+	disk->do_xref_cnt = 0;
 	disk->advise_list_depth = pending_reqs_depth;
 	disk->do_targetq = _dispatch_get_default_queue(false);
 	disk->dev = dev;
@@ -2094,12 +2094,12 @@ pick:
 	switch (result) {
 	case DISPATCH_OP_DELIVER:
 		flags = DOP_DEFAULT;
-		// Fall through
+		DISPATCH_FALLTHROUGH;
 	case DISPATCH_OP_DELIVER_AND_COMPLETE:
 		flags = (flags != DOP_DEFAULT) ? DOP_DELIVER | DOP_NO_EMPTY :
 				DOP_DEFAULT;
 		_dispatch_operation_deliver_data(op, flags);
-		// Fall through
+		DISPATCH_FALLTHROUGH;
 	case DISPATCH_OP_COMPLETE:
 		if (flags != DOP_DEFAULT) {
 			_dispatch_stream_complete_operation(stream, op);
@@ -2111,7 +2111,7 @@ pick:
 		break;
 	case DISPATCH_OP_COMPLETE_RESUME:
 		_dispatch_stream_complete_operation(stream, op);
-		// Fall through
+		DISPATCH_FALLTHROUGH;
 	case DISPATCH_OP_RESUME:
 		if (_dispatch_stream_operation_avail(stream)) {
 			stream->source_running = true;
@@ -2159,7 +2159,7 @@ _dispatch_disk_handler(void *ctx)
 				continue;
 			}
 			_dispatch_retain(op);
-			_dispatch_op_debug("retain -> %d", op, op->do_ref_cnt + 1);
+			_dispatch_op_debug("retain -> %d", op, op->do_ref_cnt);
 			disk->advise_list[i%disk->advise_list_depth] = op;
 			op->active = true;
 			_dispatch_op_debug("activate: disk %p", op, disk);
@@ -2595,7 +2595,7 @@ error:
 	case ECANCELED:
 		return DISPATCH_OP_ERR;
 	case EBADF:
-		(void)os_atomic_cmpxchg2o(op->fd_entry, err, 0, err, relaxed);
+		(void)os_atomic_cmpxchg(&op->fd_entry->err, 0, err, relaxed);
 		return DISPATCH_OP_FD_ERR;
 	default:
 		return DISPATCH_OP_COMPLETE;
