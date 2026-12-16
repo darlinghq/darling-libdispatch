@@ -76,6 +76,15 @@ set_source_files_properties(src/object.m
 		COMPILE_FLAGS "-Wno-return-type"
 )
 
+# Optimize libdispatch C/C++/ObjC sources in Debug/default builds so hot
+# queue drain, lock, semaphore, and block paths do not spill every register
+# to the stack, while keeping debug info and leaving Release flags untouched.
+set(dispatch_opt_sources ${dispatch_SRCS})
+list(FILTER dispatch_opt_sources EXCLUDE REGEX "\\.S$")
+set_property(SOURCE ${dispatch_opt_sources} APPEND PROPERTY
+	COMPILE_OPTIONS "$<$<OR:$<CONFIG:>,$<CONFIG:Debug>>:-O2;-fno-strict-aliasing>"
+)
+
 set(DYLIB_INSTALL_NAME "/usr/lib/system/libdispatch.dylib")
 
 add_circular(libdispatch_shared FAT
