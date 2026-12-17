@@ -112,6 +112,7 @@ _evfiltstr(short filt)
 #if DISPATCH_USE_KEVENT_WORKLOOP
 	_evfilt2(EVFILT_WORKLOOP);
 #endif // DISPATCH_USE_KEVENT_WORKLOOP
+	_evfilt2(EVFILT_EXCLAVES_NOTIFICATION);
 #endif // DISPATCH_EVENT_BACKEND_KEVENT
 
 	_evfilt2(DISPATCH_EVFILT_TIMER);
@@ -320,16 +321,35 @@ _dispatch_kevent_mach_msg_size(dispatch_kevent_t ke)
 {
 	// buffer size in the successful receive case, but message size (like
 	// msgh_size) in the MACH_RCV_TOO_LARGE case, i.e. add trailer size.
+
+	/* reserve top 32 bits for future */
 	return (mach_msg_size_t)ke->ext[1];
+}
+
+static inline mach_msg_size_t
+_dispatch_kevent_mach_msg_aux_size(dispatch_kevent_t ke)
+{
+	/* reserve top 32 bits for future */
+	return (mach_msg_size_t)ke->ext[3];
 }
 
 static inline bool
 _dispatch_kevent_has_machmsg_rcv_error(dispatch_kevent_t ke)
 {
-#define MACH_ERROR_RCV_SUB 0x4
+#define MACH_ERROR_RCV_SUB 0x1
 	mach_error_t kr = (mach_error_t) ke->fflags;
-	return (err_get_system(kr) == err_mach_ipc) &&
-			(err_get_sub(kr) == MACH_ERROR_RCV_SUB);
+	if (kr == MACH_MSG_SUCCESS) {
+		return false;
+	} else if (((kr & system_emask) == err_mach_ipc) &&
+			(err_get_sub(kr) == MACH_ERROR_RCV_SUB)) {
+		return true;
+	} else {
+		uintptr_t crash_reason = ke->fflags;
+#if __LP64__
+		crash_reason |= (uintptr_t)ke->flags << 32;
+#endif
+		DISPATCH_INTERNAL_CRASH(crash_reason, "Unexpected error from mach recv");
+	}
 #undef MACH_ERROR_RCV_SUB
 }
 
@@ -427,6 +447,16 @@ _dispatch_kevent_merge_ev_flags(dispatch_unote_t du, uint32_t flags)
 		// and the kernel is about to deliver an event, it can acknowledge
 		// our wish by delivering the event as a (EV_DELETE | EV_ONESHOT)
 		// event and dropping the knote at once.
+		//
+		// We clear the wlh from the du_state here to indicate that the knote
+		// is gone and doesn't need to be deleted. However, the unote still
+		// holds an sref on the wlh. Ideally we would drop that in
+		// _dispatch_unote_unregister_direct, but we don't have another bit to
+		// indicate the knote being gone and the sref still held. As such, drop
+		// the reference here.
+		dispatch_wlh_t wlh = _dispatch_unote_wlh(du);
+		_dispatch_wlh_release(wlh);
+
 		_dispatch_unote_state_set(du, DU_STATE_NEEDS_DELETE);
 	} else if (flags & (EV_ONESHOT | EV_VANISHED)) {
 		// EV_VANISHED events if re-enabled will produce another EV_VANISHED
@@ -484,12 +514,12 @@ _dispatch_kevent_merge(dispatch_unote_t du, dispatch_kevent_t ke)
 		// zero bytes happens when EV_EOF is set
 		dispatch_assert(ke->data >= 0l);
 		data = (unsigned long)ke->data;
-		os_atomic_store2o(du._dr, ds_pending_data, ~data, relaxed);
+		os_atomic_store(&du._dr->ds_pending_data, ~data, relaxed);
 		break;
 
 	case DISPATCH_UNOTE_ACTION_SOURCE_ADD_DATA:
 		data = (unsigned long)ke->data;
-		if (data) os_atomic_add2o(du._dr, ds_pending_data, data, relaxed);
+		if (data) os_atomic_add(&du._dr->ds_pending_data, data, relaxed);
 		break;
 
 	case DISPATCH_UNOTE_ACTION_SOURCE_OR_FFLAGS:
@@ -500,16 +530,16 @@ _dispatch_kevent_merge(dispatch_unote_t du, dispatch_kevent_t ke)
 
 			// We combine the data and status into a single 64-bit value.
 			value = DISPATCH_SOURCE_COMBINE_DATA_AND_STATUS(data, status);
-			os_atomic_rmw_loop2o(du._dr, ds_pending_data, odata, ndata, relaxed, {
+			os_atomic_rmw_loop(&du._dr->ds_pending_data, odata, ndata, relaxed, {
 				ndata = DISPATCH_SOURCE_GET_DATA(odata) | value;
 			});
 #if HAVE_MACH
 		} else if (du._du->du_filter == EVFILT_MACHPORT) {
 			data = DISPATCH_MACH_RECV_MESSAGE;
-			os_atomic_store2o(du._dr, ds_pending_data, data, relaxed);
+			os_atomic_store(&du._dr->ds_pending_data, data, relaxed);
 #endif
 		} else {
-			if (data) os_atomic_or2o(du._dr, ds_pending_data, data, relaxed);
+			if (data) os_atomic_or(&du._dr->ds_pending_data, data, relaxed);
 		}
 		break;
 
@@ -519,7 +549,7 @@ _dispatch_kevent_merge(dispatch_unote_t du, dispatch_kevent_t ke)
 
 	_dispatch_kevent_merge_ev_flags(du, ke->flags);
 #if DISPATCH_USE_KEVENT_QOS
-	pp = ((pthread_priority_t)ke->qos) & ~_PTHREAD_PRIORITY_FLAGS_MASK;
+	pp = _pthread_priority_strip_all_flags((pthread_priority_t)ke->qos);
 #endif
 	return dux_merge_evt(du._du, ke->flags, data, pp);
 }
@@ -876,6 +906,41 @@ _dispatch_kq_unote_set_kevent(dispatch_unote_t _du, dispatch_kevent_t dk,
 	};
 }
 
+// We have a linked list of dispatch sources that we hold srefs to, and unotes
+// that we need to free. The former is identified by having the LSb set in the
+// pointer to it. We want to drop all of those srefs/free all those unotes
+DISPATCH_ALWAYS_INLINE
+static inline void
+_dispatch_free_freelist(dispatch_deferred_free_items_t dfi)
+{
+	uint16_t count = 0;
+	while (dfi) {
+		dispatch_deferred_free_items_t next;
+		if (dfi & DISPATCH_DEFERRED_FREELIST_SREF_MARKER) {
+			dispatch_source_t ds = (dispatch_source_t)
+				(dfi & ~DISPATCH_DEFERRED_FREELIST_SREF_MARKER);
+			next = ds->ds_sref_linkage;
+			ds->ds_sref_linkage = (uintptr_t)NULL;
+			_dispatch_object_debug(ds, "%s", __func__);
+			_dispatch_queue_release_storage(ds);
+		} else {
+			dispatch_unote_class_t du = (dispatch_unote_class_t)dfi;
+			next = du->du_freelist_next;
+			du->du_freelist_next = (uintptr_t)NULL;
+			_dispatch_du_debug(__func__, du);
+			free(du);
+		}
+		count++;
+		dfi = next;
+	}
+	if (count) {
+		_dispatch_debug("freed %d deferred unotes", count);
+	}
+	if (unlikely(count > DISPATCH_DEFERRED_ITEMS_EVENT_COUNT)) {
+		DISPATCH_INTERNAL_CRASH(count, "Too many deferred free items");
+	}
+}
+
 DISPATCH_ALWAYS_INLINE
 static inline int
 _dispatch_kq_deferred_find_slot(dispatch_deferred_items_t ddi,
@@ -902,8 +967,15 @@ _dispatch_kq_deferred_reuse_slot(dispatch_wlh_t wlh,
 	if (unlikely(slot == ddi->ddi_maxevents)) {
 		int nevents = ddi->ddi_nevents;
 		ddi->ddi_nevents = 1;
+		// _dispatch_kq_update_all doesn't poll for events, and only drains
+		// errors which don't can't defer events. Assert that nothing gets
+		// pushed to the ddi unote freelist across that call.
+		dispatch_deferred_free_items_t freelist = ddi->ddi_freelist;
+		ddi->ddi_freelist = (uintptr_t)NULL;
 		_dispatch_kq_update_all(wlh, ddi->ddi_eventlist, nevents);
 		dispatch_assert(ddi->ddi_nevents == 1);
+		dispatch_assert(ddi->ddi_freelist == (uintptr_t)NULL);
+		_dispatch_free_freelist(freelist);
 		slot = 0;
 	} else if (slot == ddi->ddi_nevents) {
 		ddi->ddi_nevents++;
@@ -960,7 +1032,7 @@ void
 _dispatch_sync_ipc_handoff_begin(dispatch_wlh_t wlh, mach_port_t port,
 		uint64_t _Atomic *addr)
 {
-#if DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#if DISPATCH_USE_KEVENT_WORKLOOP
 	dispatch_kevent_s ke = {
 		.ident  = port,
 		.filter = EVFILT_WORKLOOP,
@@ -977,13 +1049,13 @@ _dispatch_sync_ipc_handoff_begin(dispatch_wlh_t wlh, mach_port_t port,
 	}
 #else
 	(void)wlh; (void)port; (void)addr;
-#endif // DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#endif // DISPATCH_USE_KEVENT_WORKLOOP
 }
 
 void
 _dispatch_sync_ipc_handoff_end(dispatch_wlh_t wlh, mach_port_t port)
 {
-#if DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#if DISPATCH_USE_KEVENT_WORKLOOP
 	dispatch_kevent_s ke = {
 		.ident  = port,
 		.filter = EVFILT_WORKLOOP,
@@ -994,14 +1066,14 @@ _dispatch_sync_ipc_handoff_end(dispatch_wlh_t wlh, mach_port_t port)
 	_dispatch_kq_deferred_update(wlh, &ke);
 #else
 	(void)wlh; (void)port;
-#endif // DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#endif // DISPATCH_USE_KEVENT_WORKLOOP
 }
 #endif
 
 DISPATCH_NOINLINE
 static bool
 _dispatch_kq_unote_update(dispatch_wlh_t wlh, dispatch_unote_t _du,
-		uint16_t action_flags)
+		uint16_t action_flags, bool free_on_delete, bool no_defer)
 {
 	dispatch_deferred_items_t ddi = _dispatch_deferred_items_get();
 	dispatch_unote_class_t du = _du._du;
@@ -1024,11 +1096,37 @@ _dispatch_kq_unote_update(dispatch_wlh_t wlh, dispatch_unote_t _du,
 			action_flags |= (ddi->ddi_eventlist[slot].flags & EV_ENABLE);
 		}
 
-		if (!(action_flags & EV_ADD) && (action_flags & EV_ENABLE)) {
+		if (!(action_flags & EV_ADD) && (action_flags & EV_ENABLE) &&
+				likely(!no_defer)) {
 			// can be deferred, so do it!
 			ke = _dispatch_kq_deferred_reuse_slot(wlh, ddi, slot);
 			_dispatch_kq_unote_set_kevent(du, ke, action_flags);
 			_dispatch_kevent_debug("deferred", ke);
+			if (action_flags & EV_DELETE) {
+				if (free_on_delete) {
+					// We own this unote now - put it in our ddi list to free
+					// after we return the event to the kernel
+					free_on_delete = false;
+					du->du_freelist_next = ddi->ddi_freelist;
+					ddi->ddi_freelist = (dispatch_deferred_free_items_t)du;
+					_dispatch_du_debug("deferred free", du);
+				} else {
+					// Take an sref on the source object associated with this
+					// unote, which extends the lifetime of the unote until we
+					// guarantee the kernel has seen the EV_DELETE. Mach
+					// channels are a subclass of sources, so we're safe to
+					// treat both as a dispatch_source_t here
+					dispatch_source_t ds = _dispatch_source_from_refs(du);
+					_dispatch_queue_retain_storage(ds);
+					dispatch_assert(ds->ds_sref_linkage == (uintptr_t)NULL);
+					ds->ds_sref_linkage = ddi->ddi_freelist;
+					ddi->ddi_freelist = (dispatch_deferred_free_items_t)ds |
+							DISPATCH_DEFERRED_FREELIST_SREF_MARKER;
+					_dispatch_du_debug("retained owner storage", du);
+				}
+			} else {
+				dispatch_assert(!(free_on_delete));
+			}
 			goto done;
 		}
 
@@ -1044,6 +1142,7 @@ _dispatch_kq_unote_update(dispatch_wlh_t wlh, dispatch_unote_t _du,
 
 done:
 	if (action_flags & EV_ADD) {
+		dispatch_assert(!free_on_delete);
 		if (unlikely(r)) {
 			_dispatch_wlh_release(wlh);
 			_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
@@ -1061,7 +1160,11 @@ done:
 		_dispatch_wlh_release(wlh);
 		_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
 		_dispatch_du_debug("deleted", du);
+		if (free_on_delete) {
+			free(du);
+		}
 	} else if (action_flags & EV_ENABLE) {
+		dispatch_assert(!free_on_delete);
 		_dispatch_du_debug("rearmed", du);
 	}
 
@@ -1165,7 +1268,7 @@ _dispatch_unote_register_muxed(dispatch_unote_t du)
 		LIST_INSERT_HEAD(&dmn->dmn_unotes_head, dul, du_link);
 #if HAVE_MACH
 		if (du._du->du_filter == DISPATCH_EVFILT_MACH_NOTIFICATION) {
-			os_atomic_store2o(du._dmsr, dmsr_notification_armed,
+			os_atomic_store(&du._dmsr->dmsr_notification_armed,
 					DISPATCH_MACH_NOTIFICATION_ARMED(dmn), relaxed);
 		}
 #endif
@@ -1199,7 +1302,7 @@ _dispatch_unote_unregister_muxed(dispatch_unote_t du)
 
 #if HAVE_MACH
 	if (dmn->dmn_kev.filter == DISPATCH_EVFILT_MACH_NOTIFICATION) {
-		os_atomic_store2o(du._dmsr, dmsr_notification_armed, false, relaxed);
+		os_atomic_store(&du._dmsr->dmsr_notification_armed, false, relaxed);
 	}
 #endif
 	_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
@@ -1241,14 +1344,15 @@ _dispatch_unote_unregister_muxed(dispatch_unote_t du)
 bool
 _dispatch_unote_register_direct(dispatch_unote_t du, dispatch_wlh_t wlh)
 {
-	return _dispatch_kq_unote_update(wlh, du, EV_ADD | EV_ENABLE);
+	return _dispatch_kq_unote_update(wlh, du, EV_ADD | EV_ENABLE, false, false);
 }
 
 void
 _dispatch_unote_resume_direct(dispatch_unote_t du)
 {
 	_dispatch_unote_state_set_bit(du, DU_STATE_ARMED);
-	_dispatch_kq_unote_update(_dispatch_unote_wlh(du), du, EV_ENABLE);
+	_dispatch_kq_unote_update(_dispatch_unote_wlh(du), du, EV_ENABLE, false,
+			false);
 }
 
 bool
@@ -1274,6 +1378,7 @@ _dispatch_unote_unregister_direct(dispatch_unote_t du, uint32_t flags)
 			// There is no knote to unregister anymore, just do it.
 			_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
 			_dispatch_du_debug("acknowledged deleted oneshot", du._du);
+			dispatch_assert(!(flags & DUU_PASS_OWNERSHIP));
 			return true;
 		}
 		if (!_du_state_armed(du_state)) {
@@ -1281,7 +1386,8 @@ _dispatch_unote_unregister_direct(dispatch_unote_t du, uint32_t flags)
 			flags |= DUU_MUST_SUCCEED;
 		}
 		if ((action & EV_ENABLE) || (flags & DUU_PROBE)) {
-			if (_dispatch_kq_unote_update(du_wlh, du, action)) {
+			if (_dispatch_kq_unote_update(du_wlh, du, action,
+					flags & DUU_PASS_OWNERSHIP, flags & DUU_NO_DEFER)) {
 				return true;
 			}
 		}
@@ -1290,6 +1396,12 @@ _dispatch_unote_unregister_direct(dispatch_unote_t du, uint32_t flags)
 		DISPATCH_INTERNAL_CRASH(0, "Unregistration failed");
 	}
 	return false;
+}
+
+void
+_dispatch_free_deferred_items(dispatch_deferred_free_items_t dfi)
+{
+	_dispatch_free_freelist(dfi);
 }
 #endif // DISPATCH_HAVE_DIRECT_KNOTES
 
@@ -1403,7 +1515,12 @@ _dispatch_kevent_workloop_priority(dispatch_queue_t dq, int which,
 		qos = DISPATCH_QOS_MAINTENANCE;
 	}
 	pthread_priority_t pp = _dispatch_qos_to_pp(qos);
-	return pp | (rq_pri & DISPATCH_PRIORITY_FLAG_OVERCOMMIT);
+
+	if (rq_pri & DISPATCH_PRIORITY_FLAG_COOPERATIVE) {
+		DISPATCH_INTERNAL_CRASH(rq_pri, "Waking up a kq with cooperative thread request is not supported");
+	}
+
+	return _pthread_priority_modify_flags(pp, 0, rq_pri & DISPATCH_PRIORITY_FLAG_OVERCOMMIT);
 }
 
 DISPATCH_ALWAYS_INLINE_NDEBUG
@@ -1592,6 +1709,19 @@ _dispatch_kevent_workloop_drain_error(dispatch_kevent_t ke, long flags)
 			//
 			return ENOENT;
 		}
+#if defined(__LP64__)
+		else {
+			//
+			// Log fflags & flags from a kevent to investigate rdar://114986686.
+			// The issue only reproduces on test racks with no automation
+			// support to get additional diagnostics.
+			//
+			uint64_t detailed_err = ((uint64_t)ke->fflags << 32);
+			detailed_err |= ((uint32_t)ke->flags << 16);
+			detailed_err |= ((uint32_t)err);
+			DISPATCH_INTERNAL_CRASH(detailed_err, "Unexpected error from kevent");
+		}
+#endif
 		break;
 	case ESTALE:
 		if ((flags & DISPATCH_KEVENT_WORKLOOP_ALLOW_ESTALE) &&
@@ -1647,12 +1777,12 @@ _dispatch_kevent_workloop_poke_drain(dispatch_kevent_t ke)
 	dispatch_deferred_items_t ddi = _dispatch_deferred_items_get();
 	dispatch_wlh_t wlh = (dispatch_wlh_t)ke->udata;
 
-#if DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#if DISPATCH_USE_KEVENT_WORKLOOP
 	if (ke->fflags & NOTE_WL_SYNC_IPC) {
 		dispatch_assert((ke->flags & EV_ERROR) && ke->data == ENOENT);
 		return _dispatch_kevent_wlh_debug("ignoring", ke);
 	}
-#endif // DISPATCH_USE_WL_SYNC_IPC_HANDOFF
+#endif // DISPATCH_USE_KEVENT_WORKLOOP
 
 	dispatch_assert(ke->fflags & NOTE_WL_THREAD_REQUEST);
 	if (ke->flags & EV_ERROR) {
@@ -1893,7 +2023,7 @@ again:
 		// see _dispatch_event_loop_drain() comments about the lazy handling
 		// of DISPATCH_EVENT_LOOP_OVERRIDE
 		dispatch_queue_t dq = (dispatch_queue_t)wlh;
-		uint64_t dq_state = os_atomic_load2o(dq, dq_state, relaxed);
+		uint64_t dq_state = os_atomic_load(&dq->dq_state, relaxed);
 
 		dispatch_assert(ddi->ddi_wlh_needs_delete);
 		ddi->ddi_wlh_needs_update = false;
@@ -1903,7 +2033,15 @@ again:
 #endif // DISPATCH_USE_KEVENT_WORKLOOP
 	n = ddi->ddi_nevents;
 	ddi->ddi_nevents = 0;
+	// It's possible for _dispatch_kq_drain to generate more deferred-free
+	// unotes when it merges the events that it polls from the kernel. That
+	// could trip the assert in _dispatch_free_freelist that the freelist
+	// was shorter than some max number. To avoid this, stack the freelist
+	// before pumping for events, and free the whole thing after.
+	dispatch_deferred_free_items_t freelist = ddi->ddi_freelist;
+	ddi->ddi_freelist = (uintptr_t)NULL;
 	_dispatch_kq_drain(wlh, ddi->ddi_eventlist, n, flags);
+	_dispatch_free_freelist(freelist);
 
 #if DISPATCH_USE_KEVENT_WORKLOOP
 	dispatch_workloop_t dwl = _dispatch_wlh_to_workloop(wlh);
@@ -2025,11 +2163,24 @@ _dispatch_event_loop_cancel_waiter(dispatch_sync_context_t dsc)
 	uint32_t kev_flags = KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS;
 	dispatch_kevent_s ke;
 
+again:
 	_dispatch_kq_fill_workloop_sync_event(&ke, DISPATCH_WORKLOOP_SYNC_END,
 			wlh, 0, dsc->dsc_waiter);
 	if (_dispatch_kq_poll(wlh, &ke, 1, &ke, 1, NULL, NULL, kev_flags)) {
 		_dispatch_kevent_workloop_drain_error(&ke, dsc->dsc_waiter_needs_cancel ?
 				0 : DISPATCH_KEVENT_WORKLOOP_ALLOW_ENOENT);
+		//
+		// quick hack for 78288114
+		//
+		// something with DISPATCH_WORKLOOP_SYNC_FAKE is not quite right
+		// we can at least make the thread in the way finish the syscall
+		// it's trying to make with directed handoffs.
+		//
+		// it's inefficient but doesn't have a priority inversion.
+		//
+		_dispatch_preemption_yield_to(dsc->dsc_waiter, 1);
+		goto again;
+
 		//
 		// Our deletion attempt is opportunistic as in most cases we will find
 		// the matching knote and break the waiter out.
@@ -2125,6 +2276,10 @@ _dispatch_event_loop_wake_owner(dispatch_sync_context_t dsc,
 	// sometimes borrow the refcount of the waiter which we will wake up.
 	//
 	if (_dispatch_kq_poll(wlh, ke, n, ke, n, NULL, NULL, kev_flags)) {
+		if (unlikely(waiter_wlh != DISPATCH_WLH_ANON && waiter_wlh != wlh)) {
+			_dispatch_bug_deprecated("Changing target queue hierarchy "
+				"with a dispatch_sync in flight");
+		}
 		_dispatch_kevent_workloop_drain_error(&ke[0], 0);
 		__builtin_unreachable();
 	}
@@ -2149,7 +2304,8 @@ _dispatch_event_loop_wait_for_ownership(dispatch_sync_context_t dsc)
 	uint64_t dq_state;
 	int i, n = 0;
 
-	dq_state = os_atomic_load2o((dispatch_queue_t)wlh, dq_state, relaxed);
+	dq_state = os_atomic_load(&((dispatch_queue_t)wlh)->dq_state, relaxed);
+reevaluate_state:
 	if (!_dq_state_drain_locked(dq_state) &&
 			_dq_state_is_enqueued_on_target(dq_state)) {
 		//
@@ -2184,6 +2340,41 @@ _dispatch_event_loop_wait_for_ownership(dispatch_sync_context_t dsc)
 		_dispatch_kq_fill_workloop_sync_event(&ke[n++],
 				DISPATCH_WORKLOOP_SYNC_DISCOVER, wlh, dq_state,
 				_dq_state_drain_owner(dq_state));
+	} else if (_dq_state_in_uncontended_sync(dq_state)) {
+		//
+		// <rdar://problem/164416008>
+		//
+		// We raced with someone uncontended syncing to the queue (and not
+		// doing a lock handoff, which doesn't set the uncontended sync bit),
+		// and we didn't set the RSW bit (because we evaluate that separately
+		// from attempting the dispatch_sync fastpath). If we park with just a
+		// NOTE_WL_SYNC_WAIT here, we won't propagate priority to the
+		// uncontended owner.
+		//
+		// This race can happen because we go into the sync slowpath if we
+		// observe an uncontended sync owner, but if that thread unlocks before
+		// we get to _dispatch_wait_prepare, we won't set the RSW bit. If
+		// another thread then uncontended syncs before we push the dsc, we'll
+		// get here while the wlh is still in uncontended sync.
+		//
+		// There is another race possible with multiple queues in the
+		// hierarchy, where a low priority thread can lock the top of the
+		// hierarchy in uncontended sync but be preempted before trying to lock
+		// the bottom of the hierarchy. High priority syncing threads can get
+		// here while the wlh is unlocked and not enqueued, and not boost the
+		// low priority preempted thread. That can't be fixed here, and needs a
+		// followup patch to the push_waiter path.
+		//
+		uint64_t new_state = dq_state | DISPATCH_QUEUE_RECEIVED_SYNC_WAIT;
+		if (os_atomic_cmpxchgv(&((dispatch_queue_t)wlh)->dq_state, dq_state,
+				new_state, &dq_state, relaxed)) {
+			// If the cmpxchgv succeeds, reevaluate the state machine with the
+			// RSW bit set. If it fails, we'll have loaded the new value into
+			// dq_state, so reevaluate with that.
+			dq_state = new_state;
+		}
+		// Note: Make sure not to increment n in any path that loops back up.
+		goto reevaluate_state;
 	}
 
 again:
@@ -2436,6 +2627,9 @@ const dispatch_source_type_s _dispatch_source_type_vfs = {
 #if HAVE_DECL_VQ_VERYLOWDISK
 			|VQ_VERYLOWDISK
 #endif
+#if HAVE_DECL_VQ_SERVEREVENT
+			|VQ_SERVEREVENT
+#endif
 #if HAVE_DECL_VQ_QUOTA
 			|VQ_QUOTA
 #endif
@@ -2447,6 +2641,12 @@ const dispatch_source_type_s _dispatch_source_type_vfs = {
 #endif
 #if HAVE_DECL_VQ_FREE_SPACE_CHANGE
 			|VQ_FREE_SPACE_CHANGE
+#endif
+#if HAVE_DECL_VQ_PURGEABLE_SPACE_CHANGE
+			|VQ_PURGEABLE_SPACE_CHANGE
+#endif
+#if HAVE_DECL_VQ_IDLE_PURGE_NOTIFY
+			|VQ_IDLE_PURGE_NOTIFY
 #endif
 			,
 	.dst_action     = DISPATCH_UNOTE_ACTION_SOURCE_OR_FFLAGS,
@@ -2472,6 +2672,9 @@ const dispatch_source_type_s _dispatch_source_type_sock = {
 #endif
 #ifdef NOTE_NOTIFY_ACK
 			|NOTE_NOTIFY_ACK
+#endif
+#ifdef NOTE_WAKE_PKT
+			|NOTE_WAKE_PKT
 #endif
 		,
 	.dst_action     = DISPATCH_UNOTE_ACTION_SOURCE_OR_FFLAGS,
@@ -2499,27 +2702,20 @@ const dispatch_source_type_s _dispatch_source_type_nw_channel = {
 #if DISPATCH_USE_MEMORYSTATUS
 
 #if DISPATCH_USE_MEMORYPRESSURE_SOURCE
-#define DISPATCH_MEMORYPRESSURE_SOURCE_MASK ( \
-		DISPATCH_MEMORYPRESSURE_NORMAL | \
-		DISPATCH_MEMORYPRESSURE_WARN | \
-		DISPATCH_MEMORYPRESSURE_CRITICAL | \
-		DISPATCH_MEMORYPRESSURE_PROC_LIMIT_WARN | \
-		DISPATCH_MEMORYPRESSURE_PROC_LIMIT_CRITICAL | \
-		DISPATCH_MEMORYPRESSURE_MSL_STATUS)
 
-#define DISPATCH_MEMORYPRESSURE_MALLOC_MASK ( \
-		DISPATCH_MEMORYPRESSURE_WARN | \
-		DISPATCH_MEMORYPRESSURE_CRITICAL | \
-		DISPATCH_MEMORYPRESSURE_PROC_LIMIT_WARN | \
-		DISPATCH_MEMORYPRESSURE_PROC_LIMIT_CRITICAL | \
-		DISPATCH_MEMORYPRESSURE_MSL_STATUS)
-
+static void _dispatch_memorypressure_create(uintptr_t);
+DISPATCH_STATIC_GLOBAL(dispatch_source_t _dispatch_memorypressure_source);
 
 static void
 _dispatch_memorypressure_handler(void *context)
 {
 	dispatch_source_t ds = context;
 	unsigned long memorypressure = dispatch_source_get_data(ds);
+
+	if ((memorypressure & DISPATCH_MEMORYPRESSURE_MSL_STATUS) &&
+			(dispatch_source_get_mask(_dispatch_memorypressure_source) != malloc_memorypressure_mask_msl_4libdispatch)) {
+		_dispatch_memorypressure_create(malloc_memorypressure_mask_msl_4libdispatch);
+	}
 
 	if (memorypressure & DISPATCH_MEMORYPRESSURE_NORMAL) {
 		_dispatch_memory_warn = false;
@@ -2542,25 +2738,34 @@ _dispatch_memorypressure_handler(void *context)
 		}
 #endif
 	}
-	memorypressure &= DISPATCH_MEMORYPRESSURE_MALLOC_MASK;
-	if (memorypressure) {
-		malloc_memory_event_handler(memorypressure);
-	}
+	malloc_memory_event_handler(memorypressure);
 }
 
-DISPATCH_STATIC_GLOBAL(dispatch_source_t _dispatch_memorypressure_source);
-
+/* create a dispatch source for memory pressure notifications */
 static void
-_dispatch_memorypressure_init(void)
+_dispatch_memorypressure_create(uintptr_t mask)
 {
 	dispatch_source_t ds = dispatch_source_create(
 			DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-			DISPATCH_MEMORYPRESSURE_SOURCE_MASK, _dispatch_mgr_q._as_dq);
+			mask, _dispatch_mgr_q._as_dq);
 	dispatch_set_context(ds, ds);
 	dispatch_source_set_event_handler_f(ds, _dispatch_memorypressure_handler);
-	_dispatch_memorypressure_source = ds;
 	dispatch_activate(ds);
+	if (_dispatch_memorypressure_source) {
+		// cancel the previous source
+		dispatch_source_cancel(_dispatch_memorypressure_source);
+		dispatch_release(_dispatch_memorypressure_source);
+	}
+	_dispatch_memorypressure_source = ds;
 }
+
+/* initialize the default memory pressure notification source */
+static void
+_dispatch_memorypressure_init(void)
+{
+	_dispatch_memorypressure_create(malloc_memorypressure_mask_default_4libdispatch);
+}
+
 #endif // DISPATCH_USE_MEMORYPRESSURE_SOURCE
 
 #if TARGET_OS_SIMULATOR // rdar://problem/9219483
@@ -2572,7 +2777,7 @@ _dispatch_ios_simulator_memorypressure_init(void *context DISPATCH_UNUSED)
 	if (!e) return;
 	_dispatch_ios_simulator_memory_warnings_fd = open(e, O_EVTONLY);
 	if (_dispatch_ios_simulator_memory_warnings_fd == -1) {
-		(void)dispatch_assume_zero(errno);
+		DISPATCH_INTERNAL_CRASH(errno, "Failed to create fd to simulator memory pressure file");
 	}
 }
 
@@ -2589,7 +2794,11 @@ _dispatch_source_memorypressure_create(dispatch_source_type_t dst,
 
 	dst = &_dispatch_source_type_vnode;
 	handle = (uintptr_t)_dispatch_ios_simulator_memory_warnings_fd;
+	if (handle < 0) {
+		return DISPATCH_UNOTE_NULL;
+	}
 	mask = NOTE_ATTRIB;
+
 
 	dispatch_unote_t du = dux_create(dst, handle, mask);
 	if (du._du) {
@@ -2645,6 +2854,17 @@ const dispatch_source_type_s _dispatch_source_type_vm = {
 	// redirected to _dispatch_source_type_memorypressure
 };
 #endif // DISPATCH_USE_MEMORYSTATUS
+
+const dispatch_source_type_s _dispatch_source_type_exclaves_notification = {
+	.dst_kind       = "exclaves_notification",
+	.dst_filter     = EVFILT_EXCLAVES_NOTIFICATION,
+	.dst_flags      = DISPATCH_EV_DIRECT|EV_CLEAR,
+	.dst_mask       = ~((uint32_t)0),
+	.dst_action     = DISPATCH_UNOTE_ACTION_SOURCE_OR_FFLAGS,
+	.dst_size       = sizeof(struct dispatch_source_refs_s),
+	.dst_create     = _dispatch_unote_create_with_handle,
+	.dst_merge_evt  = _dispatch_source_merge_evt,
+};
 
 #pragma mark mach send / notifications
 #if HAVE_MACH
@@ -2707,6 +2927,7 @@ DISPATCH_NOINLINE
 static void
 _dispatch_mach_notification_merge_msg(dispatch_unote_t du, uint32_t flags,
 		mach_msg_header_t *hdr, mach_msg_size_t msgsz DISPATCH_UNUSED,
+		mach_msg_aux_header_t *aux_hdr DISPATCH_UNUSED,
 		pthread_priority_t msg_pp DISPATCH_UNUSED,
 		pthread_priority_t ovr_pp DISPATCH_UNUSED)
 {
@@ -2957,14 +3178,14 @@ _dispatch_mach_notify_merge(mach_port_t name, uint32_t data, bool final)
 		}
 		dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
 		uint32_t fflags = (data & du._du->du_fflags);
-		os_atomic_store2o(du._du, dmsr_notification_armed, 0, relaxed);
+		os_atomic_store(&du._du->dmsr_notification_armed, 0, relaxed);
 		if (final || fflags) {
 			// consumed by dux_merge_evt()
 			_dispatch_retain_unote_owner(du);
 			if (final) _dispatch_unote_unregister_muxed(du);
 			if (fflags && dux_type(du._du)->dst_action ==
 					DISPATCH_UNOTE_ACTION_SOURCE_OR_FFLAGS) {
-				os_atomic_or2o(du._dr, ds_pending_data, fflags, relaxed);
+				os_atomic_or(&du._dr->ds_pending_data, fflags, relaxed);
 			}
 			dux_merge_evt(du._du, flags, fflags, 0);
 		}
@@ -3022,7 +3243,7 @@ _dispatch_mach_notification_set_armed(dispatch_mach_send_refs_t dmsr)
 		os_atomic_store(&DISPATCH_MACH_NOTIFICATION_ARMED(dmn), 1, relaxed);
 		LIST_FOREACH(dul, &dmn->dmn_unotes_head, du_link) {
 			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
-			os_atomic_store2o(du._du, dmsr_notification_armed, 1, relaxed);
+			os_atomic_store(&du._du->dmsr_notification_armed, 1, relaxed);
 		}
 		_dispatch_debug("machport[0x%08x]: send-possible notification armed",
 				(mach_port_name_t)dmn->dmn_kev.ident);
@@ -3100,8 +3321,8 @@ const dispatch_source_type_s _dispatch_mach_type_send = {
 
 static void
 _dispatch_kevent_mach_msg_recv(dispatch_unote_t du, uint32_t flags,
-		mach_msg_header_t *hdr, pthread_priority_t msg_pp,
-		pthread_priority_t ovr_pp)
+		mach_msg_header_t *hdr, mach_msg_aux_header_t *aux_hdr, /* Nullable */
+		pthread_priority_t msg_pp, pthread_priority_t ovr_pp)
 {
 	mach_port_t name = hdr->msgh_local_port;
 	mach_msg_size_t siz;
@@ -3118,7 +3339,7 @@ _dispatch_kevent_mach_msg_recv(dispatch_unote_t du, uint32_t flags,
 	// consumed by dux_merge_evt()
 	_dispatch_retain_unote_owner(du);
 	_dispatch_kevent_merge_ev_flags(du, flags);
-	return dux_merge_msg(du._du, flags, hdr, siz, msg_pp, ovr_pp);
+	return dux_merge_msg(du._du, flags, hdr, siz, aux_hdr, msg_pp, ovr_pp);
 }
 
 DISPATCH_NOINLINE
@@ -3127,6 +3348,8 @@ _dispatch_kevent_mach_msg_drain(dispatch_kevent_t ke)
 {
 	mach_msg_header_t *hdr = _dispatch_kevent_mach_msg_buf(ke);
 	mach_msg_size_t siz = _dispatch_kevent_mach_msg_size(ke);
+	mach_msg_aux_header_t *aux_hdr = NULL;
+	mach_msg_size_t aux_siz = _dispatch_kevent_mach_msg_aux_size(ke);
 	dispatch_unote_t du = _dispatch_kevent_get_unote(ke);
 	pthread_priority_t msg_pp = (pthread_priority_t)(ke->ext[2] >> 32);
 	pthread_priority_t ovr_pp = (pthread_priority_t)ke->qos;
@@ -3145,7 +3368,8 @@ _dispatch_kevent_mach_msg_drain(dispatch_kevent_t ke)
 			DISPATCH_INTERNAL_CRASH(kr, "EVFILT_MACHPORT with no message");
 		}
 		if (likely(!kr)) {
-			return _dispatch_kevent_mach_msg_recv(du, flags, hdr, msg_pp, ovr_pp);
+			aux_hdr = aux_siz ? (mach_msg_aux_header_t *)((uintptr_t)hdr + siz) : NULL;
+			return _dispatch_kevent_mach_msg_recv(du, flags, hdr, aux_hdr, msg_pp, ovr_pp);
 		}
 		goto out;
 	}
@@ -3153,8 +3377,10 @@ _dispatch_kevent_mach_msg_drain(dispatch_kevent_t ke)
 	if (!ke->data) {
 		DISPATCH_INTERNAL_CRASH(0, "MACH_RCV_LARGE_IDENTITY with no identity");
 	}
-	if (unlikely(ke->ext[1] > (UINT_MAX - DISPATCH_MACH_TRAILER_SIZE))) {
-		DISPATCH_INTERNAL_CRASH(ke->ext[1],
+
+	/* iOS 16: Changed to use accessor function so we can reuse top 32 bits of ext[1] in future */
+	if (unlikely(_dispatch_kevent_mach_msg_size(ke) > (UINT_MAX - DISPATCH_MACH_TRAILER_SIZE))) {
+		DISPATCH_INTERNAL_CRASH(_dispatch_kevent_mach_msg_size(ke),
 				"EVFILT_MACHPORT with overlarge message");
 	}
 
@@ -3164,14 +3390,47 @@ _dispatch_kevent_mach_msg_drain(dispatch_kevent_t ke)
 	}
 	const mach_msg_option_t options = ((DISPATCH_MACH_RCV_OPTIONS |
 			MACH_RCV_TIMEOUT | extra_options) & ~MACH_RCV_LARGE);
-	siz += DISPATCH_MACH_TRAILER_SIZE;
+	siz += DISPATCH_MACH_TRAILER_SIZE; /* if TOO_LARGE, ext1 does not account for trailer */
 	hdr = malloc(siz); // mach_msg will return TOO_LARGE if hdr/siz is NULL/0
+
+#if DISPATCH_SEND_ACTIVITY_IN_MSGV
+	mach_msg_vector_t rcv_vects[2];
+
+	aux_siz = DISPATCH_MSGV_AUX_MAX_SIZE;
+	aux_hdr = alloca(aux_siz); /* on stack */
+
+	rcv_vects[MACH_MSGV_IDX_MSG] = (mach_msg_vector_t){
+		.msgv_data = (mach_vm_address_t)hdr,
+		.msgv_rcv_addr = 0,
+		.msgv_send_size = 0,
+		.msgv_rcv_size = dispatch_assume(hdr) ? siz : 0,
+	};
+	rcv_vects[MACH_MSGV_IDX_AUX] = (mach_msg_vector_t){
+		.msgv_data = (mach_vm_address_t)aux_hdr,
+		.msgv_rcv_addr = 0,
+		.msgv_send_size = 0,
+		.msgv_rcv_size = dispatch_assume(aux_hdr) ? aux_siz: 0,
+	};
+
+	kr = mach_msg2(rcv_vects, (mach_msg_option64_t)options | MACH64_MSG_VECTOR,
+		MACH_MSG_HEADER_EMPTY, 0, 2, (mach_port_name_t)ke->data, MACH_MSG_TIMEOUT_NONE, 0);
+
+	if (likely(!kr)) {
+		flags |= DISPATCH_EV_MSG_NEEDS_FREE;
+		if (aux_hdr->msgdh_size == 0) {
+			aux_hdr = NULL;
+		}
+		return _dispatch_kevent_mach_msg_recv(du, flags, hdr, aux_hdr, msg_pp, ovr_pp);
+	}
+#else
+	/* silently drop auxiliary data on the floor */
 	kr = mach_msg(hdr, options, 0, dispatch_assume(hdr) ? siz : 0,
 			(mach_port_name_t)ke->data, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
 	if (likely(!kr)) {
 		flags |= DISPATCH_EV_MSG_NEEDS_FREE;
-		return _dispatch_kevent_mach_msg_recv(du, flags, hdr, msg_pp, ovr_pp);
+		return _dispatch_kevent_mach_msg_recv(du, flags, hdr, NULL, msg_pp, ovr_pp);
 	}
+#endif
 
 	if (kr == MACH_RCV_TOO_LARGE) {
 		_dispatch_log("BUG in libdispatch client: "
@@ -3262,14 +3521,18 @@ const dispatch_source_type_s _dispatch_mach_type_recv = {
 DISPATCH_NORETURN
 static void
 _dispatch_mach_reply_merge_evt(dispatch_unote_t du DISPATCH_UNUSED,
-		uint32_t flags, uintptr_t data DISPATCH_UNUSED,
+		uint32_t flags, uintptr_t data,
 		pthread_priority_t pp DISPATCH_UNUSED)
 {
 	if (flags & EV_VANISHED) {
 		DISPATCH_CLIENT_CRASH(0,
 				"Unexpected EV_VANISHED (do not destroy random mach ports)");
 	}
-	DISPATCH_INTERNAL_CRASH(flags, "Unexpected event");
+#if __LP64__
+	data = (uintptr_t)(kern_return_t)data;
+	data |= (uintptr_t)flags << 32;
+#endif
+	DISPATCH_INTERNAL_CRASH(data, "Unexpected event");
 }
 
 const dispatch_source_type_s _dispatch_mach_type_reply = {

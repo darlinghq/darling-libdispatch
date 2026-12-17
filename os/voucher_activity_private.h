@@ -24,7 +24,10 @@
 #if OS_VOUCHER_ACTIVITY_SPI
 #if __has_include(<mach/mach_time.h>)
 #include <mach/mach_time.h>
-#include <firehose/tracepoint_private.h>
+#ifndef __DISPATCH_BUILDING_DISPATCH__
+#include <dispatch/private.h>
+#endif /* !__DISPATCH_BUILDING_DISPATCH__ */
+#include <firehose/firehose_types_private.h>
 #endif
 #if __APPLE__
 #include <os/base.h>
@@ -32,7 +35,7 @@
 #endif
 #include <sys/uio.h>
 #include <os/object.h>
-#include "voucher_private.h"
+#include <os/voucher_private.h>
 
 #define OS_VOUCHER_ACTIVITY_SPI_VERSION 20161003
 
@@ -160,6 +163,13 @@ voucher_t
 voucher_activity_create_with_data(firehose_tracepoint_id_t *trace_id,
 		voucher_t base, firehose_activity_flags_t flags,
 		const void *pubdata, size_t publen);
+
+API_AVAILABLE(macos(15.0), ios(18.0), watchos(11.0), tvos(18.0), visionos(2.0))
+OS_VOUCHER_EXPORT OS_OBJECT_RETURNS_RETAINED OS_WARN_RESULT OS_NOTHROW
+voucher_t
+voucher_activity_create_with_data_2(firehose_tracepoint_id_t *trace_id,
+		voucher_t base, firehose_activity_flags_t flags,
+		const void *pubdata, size_t publen, uint32_t append_flags);
 
 API_DEPRECATED_WITH_REPLACEMENT("voucher_activity_create_with_data",
 		macos(10.12,10.12.4), ios(10.0,10.3), tvos(10.0,10.2), watchos(3.0,3.2))
@@ -342,6 +352,31 @@ API_AVAILABLE(macos(10.14), ios(12.0), tvos(12.0), watchos(5.0), bridgeos(3.0))
 OS_VOUCHER_EXPORT OS_WARN_RESULT OS_NOTHROW OS_NONNULL_ALL
 void *
 voucher_activity_get_logging_preferences(size_t *length);
+
+/*!
+ * @function voucher_activity_get_logging_preferences_with_port
+ *
+ * @abstract
+ * Return address and length of vm_map()ed configuration data for the logging
+ * subsystem using logd port.
+ *
+ * @discussion
+ * The data must be deallocated with vm_deallocate(). There is no initialization of firehose buffer involved.
+ *
+ * @param sendp
+ * The mach port for the daemon, this will be used to connect and fetch the preferences. It is the bootstrap
+ * port for logd. 
+ *
+ * @param length
+ * Pointer to size_t variable, filled with length of preferences buffer.
+ *
+ * @result
+ * Address of preferences buffer, returns NULL on error.
+ */
+API_AVAILABLE(macos(16.0), ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0))
+OS_VOUCHER_EXPORT OS_WARN_RESULT OS_NOTHROW OS_NONNULL_ALL
+void *
+voucher_activity_get_logging_preferences_with_port(mach_port_t sendp, size_t *length);
 
 /*!
  * @function voucher_activity_should_send_strings
