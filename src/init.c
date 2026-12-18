@@ -388,7 +388,11 @@ dispatch_get_global_queue(intptr_t priority, uintptr_t flags)
 	dispatch_assert(countof(_dispatch_root_queues) ==
 			DISPATCH_ROOT_QUEUE_COUNT);
 
-	if (flags & ~(unsigned long)DISPATCH_QUEUE_OVERCOMMIT) {
+	if (flags & ~(unsigned long)DISPATCH_QUEUE_FLAGS_MASK) {
+		return DISPATCH_BAD_INPUT;
+	}
+	if ((flags & DISPATCH_QUEUE_OVERCOMMIT) &&
+			(flags & DISPATCH_QUEUE_COOPERATIVE)) {
 		return DISPATCH_BAD_INPUT;
 	}
 	dispatch_qos_t qos = _dispatch_qos_from_queue_priority(priority);
@@ -402,6 +406,8 @@ dispatch_get_global_queue(intptr_t priority, uintptr_t flags)
 	if (qos == DISPATCH_QOS_UNSPECIFIED) {
 		return DISPATCH_BAD_INPUT;
 	}
+	// Darling has no separate cooperative pool; cooperative requests get the
+	// non-overcommit root queue
 	return _dispatch_get_root_queue(qos, flags & DISPATCH_QUEUE_OVERCOMMIT);
 }
 

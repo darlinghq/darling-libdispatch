@@ -48,9 +48,15 @@ void dispatch_async_swift_job(dispatch_queue_t queue, void *job,
  * @constant DISPATCH_QUEUE_OVERCOMMIT
  * The queue will create a new thread for invoking blocks, regardless of how
  * busy the computer is.
+ *
+ * @constant DISPATCH_QUEUE_COOPERATIVE
+ * Requests the cooperative global queue for the QOS class. Darling has no
+ * separate cooperative pool: this maps to the non-overcommit root queue.
+ * Cannot be combined with DISPATCH_QUEUE_OVERCOMMIT.
  */
 enum {
 	DISPATCH_QUEUE_OVERCOMMIT = 0x2ull,
+	DISPATCH_QUEUE_COOPERATIVE = 0x4ull,
 };
 
 /*!
@@ -153,7 +159,8 @@ void
 dispatch_set_qos_class_fallback(dispatch_object_t object,
 		dispatch_qos_class_t qos_class);
 
-#define DISPATCH_QUEUE_FLAGS_MASK (DISPATCH_QUEUE_OVERCOMMIT)
+#define DISPATCH_QUEUE_FLAGS_MASK \
+		(DISPATCH_QUEUE_OVERCOMMIT | DISPATCH_QUEUE_COOPERATIVE)
 
 #if __APPLE__
 #  define DISPATCH_QUEUE_NULLABLE_PTHREAD_ATTR_PTR
