@@ -27,6 +27,7 @@
 #include <dispatch/dispatch.h>
 #include <dispatch/private.h>
 #include <fcntl.h>
+#include <string.h>
 
 #define printf_data(p, s) ({ \
 	__typeof__(s) _i; \
@@ -842,12 +843,70 @@ encode64_test(void * context)
 	});
 }
 
+#pragma mark - padding tests
+
+// Decodes the input as two regions split at every position, including none.
+static void
+padding_test_one(dispatch_data_format_type_t format, const char *input,
+		const char *expected)
+{
+	size_t len = strlen(input), want = strlen(expected), split, size;
+	for (split = 0; split < len; split++) {
+		dispatch_data_t head = dispatch_data_create(input, split, NULL,
+				DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		dispatch_data_t tail = dispatch_data_create(input + split, len - split,
+				NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		dispatch_data_t data = dispatch_data_create_concat(head, tail);
+		dispatch_data_t out = dispatch_data_create_with_transform(data, format,
+				DISPATCH_DATA_FORMAT_TYPE_NONE);
+		test_ptr_notnull(input, out);
+		if (out) {
+			const void *ptr;
+			dispatch_data_t map = dispatch_data_create_map(out, &ptr, &size);
+			test_long(input, size, want);
+			if (size == want && size) {
+				test_long(input, memcmp(ptr, expected, size), 0);
+			}
+			dispatch_release(map);
+			dispatch_release(out);
+		}
+		dispatch_release(data);
+		dispatch_release(tail);
+		dispatch_release(head);
+	}
+}
+
+static void
+padding_test(void)
+{
+	static const char *const base64[][2] = {
+		{ "Zg==\n", "f" }, { "Zm9vYg==", "foob" }, { "Zm9vYmE=", "fooba" },
+		{ "Zg==Zm9v", "ffoo" }, { "====", "" }, { "=", "" },
+		{ "Zm9vYg=", "foo" }, { "Zm9", "" },
+	};
+	static const char *const base32[][2] = {
+		{ "MY======\n", "f" }, { "MZXQ====", "fo" }, { "MZXW6===", "foo" },
+		{ "MZXW6YQ=", "foob" }, { "MY======MZXQ====", "ffo" }, { "=", "" },
+	};
+	size_t i;
+	for (i = 0; i < sizeof(base64) / sizeof(base64[0]); i++) {
+		padding_test_one(DISPATCH_DATA_FORMAT_TYPE_BASE64, base64[i][0],
+				base64[i][1]);
+	}
+	for (i = 0; i < sizeof(base32) / sizeof(base32[0]); i++) {
+		padding_test_one(DISPATCH_DATA_FORMAT_TYPE_BASE32, base32[i][0],
+				base32[i][1]);
+	}
+}
+
 #pragma mark - main
 
 int
 main(void)
 {
 	test_start("Dispatch data transforms test");
+
+	padding_test();
 
 	dispatch_group_t group = dispatch_group_create();
 	dispatch_group_async_f(group, dispatch_get_main_queue(), group, encode64_test);
