@@ -6441,7 +6441,15 @@ _dispatch_root_queue_poke(dispatch_queue_global_t dq, int n, int floor)
 	if (likely(dx_type(dq) == DISPATCH_QUEUE_GLOBAL_ROOT_TYPE))
 #endif
 	{
-		if (unlikely(!os_atomic_cmpxchg2o(dq, dgq_pending, 0, n, relaxed))) {
+		// Store even when a request is pending: a drainer that lowers
+		// dgq_pending (acquire) after this store (release) then sees our item,
+		// and one that lowered it to 0 before makes us request a thread. A failed
+		// cmpxchg orders nothing.
+		int old_pending, new_pending;
+		os_atomic_rmw_loop2o(dq, dgq_pending, old_pending, new_pending, release, {
+			new_pending = old_pending ? old_pending : n;
+		});
+		if (unlikely(old_pending)) {
 			_dispatch_root_queue_debug("worker thread request still pending "
 					"for global queue: %p", dq);
 			return;
@@ -6501,7 +6509,7 @@ __DISPATCH_ROOT_QUEUE_CONTENDED_WAIT__(dispatch_queue_global_t dq,
 		// Since we have serious contention, we need to back off.
 		if (!pending) {
 			// Mark this queue as pending to avoid requests for further threads
-			(void)os_atomic_inc2o(dq, dgq_pending, relaxed);
+			(void)os_atomic_inc2o(dq, dgq_pending, release);
 			pending = true;
 		}
 		_dispatch_contention_usleep(sleep_time);
@@ -6511,12 +6519,16 @@ __DISPATCH_ROOT_QUEUE_CONTENDED_WAIT__(dispatch_queue_global_t dq,
 
 	// The ratio of work to libdispatch overhead must be bad. This
 	// scenario implies that there are too many threads in the pool.
-	// Create a new pending thread and then exit this thread.
-	// The kernel will grant a new thread when the load subsides.
+	// Exit this thread unless work is still queued.
 	_dispatch_debug("contention on global queue: %p", dq);
 out:
 	if (pending) {
-		(void)os_atomic_dec2o(dq, dgq_pending, relaxed);
+		(void)os_atomic_dec2o(dq, dgq_pending, acquire);
+		// An enqueuer that saw our mark did not request a thread, so look at
+		// the queue again now that the mark is gone.
+		if (_dispatch_queue_class_probe(dq)) {
+			status = DISPATCH_ROOT_QUEUE_DRAIN_READY;
+		}
 	}
 	if (status == DISPATCH_ROOT_QUEUE_DRAIN_WAIT) {
 		_dispatch_root_queue_poke(dq, 1, 0);
@@ -6780,7 +6792,7 @@ _dispatch_worker_thread2(pthread_priority_t pp)
 	_dispatch_introspection_thread_add();
 	_dispatch_trace_runtime_event(worker_unpark, dq, 0);
 
-	int pending = os_atomic_dec2o(dq, dgq_pending, relaxed);
+	int pending = os_atomic_dec2o(dq, dgq_pending, acquire);
 	dispatch_assert(pending >= 0);
 	_dispatch_root_queue_drain(dq, dq->dq_priority,
 			DISPATCH_INVOKE_WORKER_DRAIN | DISPATCH_INVOKE_REDIRECTING_DRAIN);
@@ -6831,7 +6843,7 @@ _dispatch_worker_thread(void *context)
 	dispatch_queue_global_t dq = context;
 	dispatch_pthread_root_queue_context_t pqc = dq->do_ctxt;
 
-	int pending = os_atomic_dec2o(dq, dgq_pending, relaxed);
+	int pending = os_atomic_dec2o(dq, dgq_pending, acquire);
 	if (unlikely(pending < 0)) {
 		DISPATCH_INTERNAL_CRASH(pending, "Pending thread request underflow");
 	}
