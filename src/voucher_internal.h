@@ -726,6 +726,15 @@ _voucher_mach_msg_clear(mach_msg_header_t *msg, bool move_send)
 	return MACH_VOUCHER_NULL;
 }
 
+DISPATCH_ALWAYS_INLINE
+static inline voucher_t
+_voucher_create_with_mach_msgv(mach_msg_header_t *msg,
+		mach_msg_aux_header_t *aux)
+{
+	(void)msg; (void)aux;
+	return NULL;
+}
+
 #define _dispatch_voucher_ktrace_dc_push(dc)
 #define _dispatch_voucher_ktrace_dc_pop(dc, v)
 #define _dispatch_voucher_ktrace_dmsg_push(dmsg)

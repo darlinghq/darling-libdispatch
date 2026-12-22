@@ -29,6 +29,7 @@
 #ifdef DARLING
 work_interval_instance_t work_interval_instance_alloc(work_interval_t wi);
 void work_interval_instance_clear(work_interval_instance_t wii);
+void work_interval_instance_set_complexity(work_interval_instance_t wii, uint64_t complexity);
 int work_interval_instance_finish(work_interval_instance_t wii);
 void work_interval_instance_free(work_interval_instance_t wii);
 void work_interval_instance_set_deadline(work_interval_instance_t wii, uint64_t deadline);
