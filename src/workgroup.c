@@ -538,7 +538,7 @@ _os_workgroup_set_work_interval_name(os_workgroup_t wg, const char *name)
 		return;
 	}
 
-#if !TARGET_OS_SIMULATOR
+#if !TARGET_OS_SIMULATOR && !defined(DARLING) // darlingserver has no such operation
 	int ret = __work_interval_ctl(WORK_INTERVAL_OPERATION_SET_NAME, wg->port,
 			wi_name, sizeof(wi_name));
 	if (ret == -1) {
@@ -570,7 +570,7 @@ _os_workgroup_set_work_interval_workload_id(os_workgroup_t wg,
 	char wlid_name[WORK_INTERVAL_WORKLOAD_ID_NAME_MAX];
 	strlcpy(wlid_name, workload_id, sizeof(wlid_name));
 
-#if !TARGET_OS_SIMULATOR
+#if !TARGET_OS_SIMULATOR && !defined(DARLING) // darlingserver has no such operation
 	/* SET_WORKLOAD_ID cross-checks the workinterval type in the original
 	 * work_interval create flags against the ones specified here to ensure the
 	 * requested workload ID is consistent & compatible. */
@@ -602,6 +602,8 @@ _os_workgroup_set_work_interval_workload_id(os_workgroup_t wg,
 	} else {
 		wg->wg_state |= OS_WORKGROUP_HAS_WORKLOAD_ID;
 	}
+#elif defined(DARLING)
+	wg->wg_state |= OS_WORKGROUP_HAS_WORKLOAD_ID;
 #endif // !TARGET_OS_SIMULATOR
 	return ret;
 }
@@ -893,6 +895,10 @@ _os_workgroup_interval_copy_telemetry_data(os_workgroup_interval_t wgi,
 	/* Not yet supported on the simulator */
 	(void)wgi;
 	(void)data;
+#elif defined(DARLING)
+	/* Darling has no work interval telemetry: report that nothing was counted */
+	(void)wgi;
+	memset(data->telemetry_dst, 0, data->telemetry_size);
 #else
 	struct work_interval_data wi_data;
 
