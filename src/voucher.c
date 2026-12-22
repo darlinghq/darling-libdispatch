@@ -2088,6 +2088,16 @@ _voucher_activity_debug_channel_init(void)
 }
 
 void
+_voucher_atfork_prepare(void)
+{
+}
+
+void
+_voucher_atfork_parent(void)
+{
+}
+
+void
 _voucher_atfork_child(void)
 {
 }
