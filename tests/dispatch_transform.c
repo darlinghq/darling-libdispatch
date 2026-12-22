@@ -888,6 +888,10 @@ padding_test(void)
 		{ "MY======\n", "f" }, { "MZXQ====", "fo" }, { "MZXW6===", "foo" },
 		{ "MZXW6YQ=", "foob" }, { "MY======MZXQ====", "ffo" }, { "=", "" },
 	};
+	static const char *const base32hex[][2] = {
+		{ "CO======\n", "f" }, { "CPNG====", "fo" }, { "CPNMU===", "foo" },
+		{ "CPNMUOG=", "foob" }, { "CO======CPNG====", "ffo" }, { "=", "" },
+	};
 	size_t i;
 	for (i = 0; i < sizeof(base64) / sizeof(base64[0]); i++) {
 		padding_test_one(DISPATCH_DATA_FORMAT_TYPE_BASE64, base64[i][0],
@@ -896,6 +900,10 @@ padding_test(void)
 	for (i = 0; i < sizeof(base32) / sizeof(base32[0]); i++) {
 		padding_test_one(DISPATCH_DATA_FORMAT_TYPE_BASE32, base32[i][0],
 				base32[i][1]);
+	}
+	for (i = 0; i < sizeof(base32hex) / sizeof(base32hex[0]); i++) {
+		padding_test_one(DISPATCH_DATA_FORMAT_TYPE_BASE32HEX, base32hex[i][0],
+				base32hex[i][1]);
 	}
 }
 
