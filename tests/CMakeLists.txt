@@ -102,6 +102,9 @@ set_target_properties(dispatch_test_c99 PROPERTIES
 
 dispatch_add_unit_test(plusplus SOURCES dispatch_plusplus.cpp)
 
+dispatch_add_unit_test(block_weak SOURCES dispatch_block_weak.m)
+target_link_libraries(dispatch_test_block_weak objc)
+
 #
 # configure and install runner scripts
 #

@@ -61,11 +61,11 @@ _os_objc_alloc(Class cls, size_t size)
 	return obj;
 }
 
-static void*
-_os_objc_destructInstance(id obj)
+static void
+_os_objc_destructInstance(const void *block)
 {
-	// noop if only Libystem is loaded
-	return obj;
+	// Heap blocks must unregister the runtime's weak references before being freed.
+	objc_destructInstance((id)block);
 }
 
 #if DISPATCH_COCOA_COMPAT
@@ -80,7 +80,7 @@ _os_object_init(void)
 		sizeof(Block_callbacks_RR),
 		(void (*)(const void *))&objc_retain,
 		(void (*)(const void *))&objc_release,
-		(void (*)(const void *))&_os_objc_destructInstance
+		&_os_objc_destructInstance
 	};
 	_Block_use_RR2(&callbacks);
 #if DISPATCH_COCOA_COMPAT

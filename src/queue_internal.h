@@ -1276,7 +1276,7 @@ struct dispatch_apply_s {
 	dispatch_continuation_t da_dc;
 #endif
 	size_t _Atomic da_index;
-#if DISPATCH_INTROSPECTION
+#if DISPATCH_INTROSPECTION || OS_OBJECT_HAVE_OBJC1 // keeps da_dc at dc_flags on i386
 	size_t _Atomic da_todo;
 #endif
 	size_t da_iterations;

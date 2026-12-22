@@ -632,7 +632,15 @@ _dispatch_kq_create(intptr_t *fd_ptr)
 	_dispatch_fork_becomes_unsafe();
 #if DISPATCH_USE_GUARDED_FD
 	guardid_t guard = (uintptr_t)fd_ptr;
+#ifdef DARLING
+	// On macOS this kqueue is not a file descriptor; its emulation lives in Darling's internal descriptor range so that
+	// the numbers a program counts on open() and pipe() to hand out stay free.
+	extern int __darling_kqueue_internal(void);
+	(void)guard;
+	kqfd = __darling_kqueue_internal();
+#else
 	kqfd = guarded_kqueue_np(&guard, GUARD_CLOSE | GUARD_DUP);
+#endif
 #else
 	(void)guard_ptr;
 	kqfd = kqueue();

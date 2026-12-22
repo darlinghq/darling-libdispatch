@@ -6,7 +6,7 @@ endif(COMMAND cmake_policy)
 
 enable_language(C CXX)
 
-add_definitions(-Dtypeof=__typeof__ -ggdb -O0)
+add_definitions(-Dtypeof=__typeof__)
 add_definitions(-DPRIVATE -D__PTHREAD_EXPOSE_INTERNALS__ -D__BLOCKS__ -DDISPATCH_USE_DTRACE=0 -DNeXT_RUNTIME=1 -DNS_RETURNS_INNER_POINTER=
 	-DDISPATCH_USE_INTERNAL_WORKQUEUE=0
 	-DDISPATCH_USE_KEVENT_WORKQUEUE=0
@@ -14,6 +14,7 @@ add_definitions(-DPRIVATE -D__PTHREAD_EXPOSE_INTERNALS__ -D__BLOCKS__ -DDISPATCH
 	-DHAVE_PTHREAD_WORKQUEUE_QOS=0
 	-DVOUCHER_USE_MACH_VOUCHER=0
 	-DDISPATCH_USE_WORKQUEUE_NARROWING=0
+	-DDISPATCH_SEND_ACTIVITY_IN_MSGV=0
 	-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1
 )
 
@@ -36,6 +37,7 @@ set(dispatch_SRCS
 	src/apply.c
 	src/benchmark.c
 	src/block.cpp
+	src/client_callout.mm
 	src/data.c
 	src/data.m
 	src/event/event.c
