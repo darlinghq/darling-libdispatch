@@ -97,7 +97,7 @@ static const signed char base32hex_decode_table[] = {
 	30, 31
 };
 static const ssize_t base32hex_decode_table_size =
-		sizeof(base32hex_encode_table) / sizeof(*base32hex_encode_table);
+		sizeof(base32hex_decode_table) / sizeof(*base32hex_decode_table);
 
 static const unsigned char base64_encode_table[] =
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -637,25 +637,28 @@ _dispatch_transform_from_base32_with_table(dispatch_data_t data,
 				*ptr++ = (x >> 16) & 0xff;
 				*ptr++ = (x >> 8) & 0xff;
 				*ptr++ = x & 0xff;
+
+				// Padding shortens only the group it is in, which may have
+				// started in an earlier region.
+				switch (pad) {
+				case 1:
+					ptr -= 1;
+					break;
+				case 3:
+					ptr -= 2;
+					break;
+				case 4:
+					ptr -= 3;
+					break;
+				case 6:
+					ptr -= 4;
+					break;
+				}
+				pad = 0;
 			}
 		}
 
 		size_t final = (size_t)(ptr - dest);
-		switch (pad) {
-		case 1:
-			final -= 1;
-			break;
-		case 3:
-			final -= 2;
-			break;
-		case 4:
-			final -= 3;
-			break;
-		case 6:
-			final -= 4;
-			break;
-		}
-
 		dispatch_data_t val = dispatch_data_create(dest, final, NULL,
 				DISPATCH_DATA_DESTRUCTOR_FREE);
 		dispatch_data_t concat = dispatch_data_create_concat(rv, val);
@@ -880,14 +883,15 @@ _dispatch_transform_from_base64(dispatch_data_t data)
 				*ptr++ = (x >> 16) & 0xff;
 				*ptr++ = (x >> 8) & 0xff;
 				*ptr++ = x & 0xff;
+
+				// Padding shortens only the group it is in, which may have
+				// started in an earlier region; a group holds three bytes.
+				ptr -= MIN(pad, 3);
+				pad = 0;
 			}
 		}
 
 		size_t final = (size_t)(ptr - dest);
-		if (pad > 0) {
-			// 2 bytes of pad means only had one char in final group
-			final -= pad;
-		}
 
 		dispatch_data_t val = dispatch_data_create(dest, final, NULL,
 				DISPATCH_DATA_DESTRUCTOR_FREE);
