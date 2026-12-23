@@ -568,7 +568,8 @@ _dispatch_thread_main_event_wait_slow(dispatch_thread_event_t dte)
 		}
 		uint32_t flags = UL_UNFAIR_LOCK | ULF_NO_ERRNO;
 		int rc = __ulock_wait(flags, &dte->dte_value, value, 0);
-		if (likely((rc == 0) || (rc == -EFAULT) || (rc == -EINTR))) {
+		// More than 0 means that others may wait too, see _dlock_wait().
+		if (likely((rc >= 0) || (rc == -EFAULT) || (rc == -EINTR))) {
 			continue;
 		}
 		if (rc == -EOWNERDEAD) {
