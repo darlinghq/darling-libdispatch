@@ -7190,8 +7190,7 @@ __DISPATCH_ROOT_QUEUE_CONTENDED_WAIT__(dispatch_queue_global_t dq,
 
 	// The ratio of work to libdispatch overhead must be bad. This
 	// scenario implies that there are too many threads in the pool.
-	// Create a new pending thread and then exit this thread.
-	// The kernel will grant a new thread when the load subsides.
+	// Exit this thread unless work is still queued.
 	_dispatch_debug("contention on global queue: %p", dq);
 out:
 	if (pending) {
