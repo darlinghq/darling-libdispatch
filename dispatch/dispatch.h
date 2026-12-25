@@ -61,6 +61,13 @@
 #define __DISPATCH_INDIRECT__
 #endif
 
+#if defined(DARLING) && defined(__clang__)
+// The object declarations use classes newer than the deployment target, and
+// these are not system headers in Darling's build: one warning in every file.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+#endif
+
 #include <os/object.h>
 #include <os/workgroup.h>
 #include <dispatch/base.h>
@@ -76,6 +83,10 @@
 #include <dispatch/io.h>
 #include <dispatch/workloop.h>
 #include <dispatch/dispatch_swift_shims.h>
+
+#if defined(DARLING) && defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 #undef __DISPATCH_INDIRECT__
 #endif /* !__DISPATCH_BUILDING_DISPATCH__ */
