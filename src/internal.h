@@ -95,6 +95,13 @@
 #define OS_OBJECT_HAVE_OBJC_SUPPORT 0
 #endif // USE_OBJC
 
+// The public header declares the class of dispatch data as it is where it is bridged to NSData, rooted at NSObject.
+// 32-bit x86 has no such bridge: there the class is a subclass of OS_dispatch_object, as on macOS 10.14.4, and gets
+// reference counting and disposal from it.
+#if USE_OBJC && defined(__OBJC__) && defined(__i386__)
+#define DISPATCH_DATA_DECL(name) DISPATCH_DECL(name)
+#endif
+
 #include <dispatch/dispatch.h>
 #include <dispatch/base.h>
 
