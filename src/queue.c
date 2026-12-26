@@ -2716,14 +2716,14 @@ _dispatch_lane_create_with_target(const char *label, dispatch_queue_attr_t dqa,
 	//
 
 	dispatch_qos_t qos = dqai.dqai_qos;
-#if !HAVE_PTHREAD_WORKQUEUE_QOS
+#if !HAVE_PTHREAD_WORKQUEUE_QOS && !defined(DARLING)
 	if (qos == DISPATCH_QOS_USER_INTERACTIVE) {
 		dqai.dqai_qos = qos = DISPATCH_QOS_USER_INITIATED;
 	}
 	if (qos == DISPATCH_QOS_MAINTENANCE) {
 		dqai.dqai_qos = qos = DISPATCH_QOS_BACKGROUND;
 	}
-#endif // !HAVE_PTHREAD_WORKQUEUE_QOS
+#endif // !HAVE_PTHREAD_WORKQUEUE_QOS && !defined(DARLING)
 
 	_dispatch_queue_attr_overcommit_t overcommit = dqai.dqai_overcommit;
 	if (overcommit != _dispatch_queue_attr_overcommit_unspecified && tq) {

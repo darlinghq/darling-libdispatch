@@ -396,7 +396,7 @@ dispatch_get_global_queue(intptr_t priority, uintptr_t flags)
 		return DISPATCH_BAD_INPUT;
 	}
 	dispatch_qos_t qos = _dispatch_qos_from_queue_priority(priority);
-#if !HAVE_PTHREAD_WORKQUEUE_QOS
+#if !HAVE_PTHREAD_WORKQUEUE_QOS && !defined(DARLING)
 	if (qos == QOS_CLASS_MAINTENANCE) {
 		qos = DISPATCH_QOS_BACKGROUND;
 	} else if (qos == QOS_CLASS_USER_INTERACTIVE) {
