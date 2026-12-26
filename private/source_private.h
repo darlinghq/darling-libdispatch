@@ -78,7 +78,7 @@ DISPATCH_SOURCE_TYPE_DECL(interval);
  * @const DISPATCH_SOURCE_TYPE_VFS
  * @discussion Apple-internal dispatch source that monitors for vfs events
  * defined by dispatch_vfs_flags_t.
- * The handle is a process identifier (pid_t).
+ * The handle is required to be NULL.
  */
 #define DISPATCH_SOURCE_TYPE_VFS (&_dispatch_source_type_vfs)
 API_AVAILABLE(macos(10.6), ios(4.0)) DISPATCH_LINUX_UNAVAILABLE()
@@ -123,6 +123,15 @@ DISPATCH_SOURCE_TYPE_DECL(sock);
 API_AVAILABLE(macos(10.13), ios(11.0), tvos(11.0), watchos(4.0)) DISPATCH_LINUX_UNAVAILABLE()
 DISPATCH_SOURCE_TYPE_DECL(nw_channel);
 
+/*!
+ * @const DISPATCH_SOURCE_TYPE_EXCLAVES_NOTIFICATION
+ * @discussion A dispatch source that monitors exclaves notifications
+ * The mask describes desired events from exclaves.
+ */
+#define DISPATCH_SOURCE_TYPE_EXCLAVES_NOTIFICATION (&_dispatch_source_type_exclaves_notification)
+API_AVAILABLE(macos(14.3), ios(17.4)) DISPATCH_LINUX_UNAVAILABLE()
+DISPATCH_SOURCE_TYPE_DECL_SWIFT(exclaves_notification, DispatchSourceExclavesNotification);
+
 __END_DECLS
 
 /*!
@@ -166,6 +175,9 @@ __END_DECLS
  *
  * @constant DISPATCH_SOCK_NOTIFY_ACK
  * Notify acknowledgement
+ *
+ * @constant DISPATCH_SOCK_WAKE_PKT
+ * Notify reception of wake packet
  */
 enum {
 	DISPATCH_SOCK_CONNRESET = 0x00000001,
@@ -183,6 +195,7 @@ enum {
 	DISPATCH_SOCK_DISCONNECTED = 0x00001000,
 	DISPATCH_SOCK_CONNINFO_UPDATED = 0x00002000,
 	DISPATCH_SOCK_NOTIFY_ACK = 0x00004000,
+	DISPATCH_SOCK_WAKE_PKT DISPATCH_ENUM_API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(9.0))= 0x00008000,
 };
 
 /*!
@@ -240,11 +253,20 @@ enum {
  * @constant DISPATCH_VFS_NEARLOWDISK
  * Filesystem is nearly full (below NEARLOWDISK level).
  *
+ * @constant DISPATCH_VFS_SERVEREVENT
+ * Server issued a notification/warning
+ *
  * @constant DISPATCH_VFS_DESIREDDISK
  * Filesystem has exceeded the DESIREDDISK level
  *
  * @constant DISPATCH_VFS_FREE_SPACE_CHANGE
  * Filesystem free space changed.
+ *
+ * @constant DISPATCH_VFS_PURGEABLE_SPACE_CHANGE
+ * Purgeable disk space has significantly changed
+ *
+ * @constant DISPATCH_VFS_IDLE_PURGE_NOTIFY
+ * Filesystem is nearly full (below DESIREDDISK level).
  */
 enum {
 	DISPATCH_VFS_NOTRESP = 0x0001,
@@ -257,10 +279,13 @@ enum {
 	DISPATCH_VFS_NOTRESPLOCK = 0x0080,
 	DISPATCH_VFS_UPDATE = 0x0100,
 	DISPATCH_VFS_VERYLOWDISK = 0x0200,
+	DISPATCH_VFS_SERVEREVENT = 0x0800,
 	DISPATCH_VFS_QUOTA = 0x1000,
 	DISPATCH_VFS_NEARLOWDISK = 0x2000,
 	DISPATCH_VFS_DESIREDDISK = 0x4000,
 	DISPATCH_VFS_FREE_SPACE_CHANGE = 0x8000,
+	DISPATCH_VFS_PURGEABLE_SPACE_CHANGE = 0x10000,
+	DISPATCH_VFS_IDLE_PURGE_NOTIFY = 0x20000,
 };
 
 /*!

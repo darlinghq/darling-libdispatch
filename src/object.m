@@ -94,10 +94,19 @@ _os_object_init(void)
 }
 
 _os_object_t
+_os_object_alloc_bridged(const void *cls, size_t size)
+{
+	return _os_objc_alloc(cls, size);
+}
+
+_os_object_t
 _os_object_alloc_realized(const void *cls, size_t size)
 {
 	dispatch_assert(size >= sizeof(struct _os_object_s));
-	return _os_objc_alloc(cls, size);
+	_os_object_t obj = _os_objc_alloc(cls, size);
+	((struct _os_object_s *)obj)->os_obj_ref_cnt = 1;
+	((struct _os_object_s *)obj)->os_obj_xref_cnt = 1;
+	return obj;
 }
 
 _os_object_t
@@ -105,7 +114,7 @@ _os_object_alloc(const void *_cls, size_t size)
 {
 	dispatch_assert(size >= sizeof(struct _os_object_s));
 	Class cls = _cls ? [(id)_cls class] : [OS_OBJECT_CLASS(object) class];
-	return _os_objc_alloc(cls, size);
+	return _os_object_alloc_realized(cls, size);
 }
 
 void
@@ -203,6 +212,12 @@ DISPATCH_UNAVAILABLE_INIT()
 #pragma mark _dispatch_objc
 #if OS_OBJECT_HAVE_OBJC2
 
+/*
+ * We should not set any fields following isa for objects
+ * that require toll-free bridging as they could be literally
+ * anything. DISPATCH_OBJECT_TFB takes care re-routing the
+ * relevant retain/release calls for ref counting.
+ */
 id
 _dispatch_objc_alloc(Class cls, size_t size)
 {
@@ -409,6 +424,7 @@ DISPATCH_CLASS_IMPL(queue_global)
 #if DISPATCH_USE_PTHREAD_ROOT_QUEUES
 DISPATCH_CLASS_IMPL(queue_pthread_root)
 #endif
+DISPATCH_CLASS_IMPL(queue_cooperative)
 DISPATCH_CLASS_IMPL(queue_mgr)
 DISPATCH_CLASS_IMPL(queue_attr)
 DISPATCH_CLASS_IMPL(mach_msg)
@@ -418,6 +434,7 @@ DISPATCH_CLASS_IMPL(disk)
 
 #pragma mark os_workgroups
 
+#if HAVE_MACH
 @implementation OS_OBJECT_CLASS(os_workgroup)
 DISPATCH_UNAVAILABLE_INIT()
 OS_OBJECT_USES_XREF_DISPOSE()
@@ -462,8 +479,11 @@ DISPATCH_UNAVAILABLE_INIT()
 DISPATCH_UNAVAILABLE_INIT()
 @end
 
+#endif
+
 #pragma mark eventlink
 
+#if HAVE_MACH
 @implementation OS_OBJECT_CLASS(os_eventlink)
 DISPATCH_UNAVAILABLE_INIT()
 
@@ -473,7 +493,7 @@ DISPATCH_UNAVAILABLE_INIT()
 }
 
 @end
-
+#endif
 
 // Darling-only conditional; the upstream sources don't have this conditional (but they should)
 #if defined(DARLING) && VOUCHER_USE_MACH_VOUCHER
@@ -546,71 +566,5 @@ _dispatch_last_resort_autorelease_pool_pop(dispatch_invoke_context_t dic)
 }
 
 #endif // DISPATCH_COCOA_COMPAT
-
-#pragma mark -
-#pragma mark dispatch_client_callout
-
-// Abort on uncaught exceptions thrown from client callouts rdar://8577499
-#if DISPATCH_USE_CLIENT_CALLOUT && !__USING_SJLJ_EXCEPTIONS__ && \
-		OS_OBJECT_HAVE_OBJC2
-// On platforms with zero-cost exceptions, use a compiler-generated catch-all
-// exception handler.
-
-DISPATCH_NORETURN extern void objc_terminate(void);
-
-#undef _dispatch_client_callout
-void
-_dispatch_client_callout(void *ctxt, dispatch_function_t f)
-{
-	@try {
-		return f(ctxt);
-	}
-	@catch (...) {
-		objc_terminate();
-	}
-}
-
-#undef _dispatch_client_callout2
-void
-_dispatch_client_callout2(void *ctxt, size_t i, void (*f)(void *, size_t))
-{
-	@try {
-		return f(ctxt, i);
-	}
-	@catch (...) {
-		objc_terminate();
-	}
-}
-
-#if HAVE_MACH
-#undef _dispatch_client_callout3
-void
-_dispatch_client_callout3(void *ctxt, dispatch_mach_reason_t reason,
-		dispatch_mach_msg_t dmsg, dispatch_mach_async_reply_callback_t f)
-{
-	@try {
-		return f(ctxt, reason, dmsg);
-	}
-	@catch (...) {
-		objc_terminate();
-	}
-}
-
-#undef _dispatch_client_callout4
-void
-_dispatch_client_callout4(void *ctxt, dispatch_mach_reason_t reason,
-		dispatch_mach_msg_t dmsg, mach_error_t error,
-		dispatch_mach_handler_function_t f)
-{
-	@try {
-		return f(ctxt, reason, dmsg, error);
-	}
-	@catch (...) {
-		objc_terminate();
-	}
-}
-#endif // HAVE_MACH
-
-#endif // DISPATCH_USE_CLIENT_CALLOUT
 
 #endif // USE_OBJC

@@ -7,7 +7,7 @@
 
 /* Define to 1 if you have the declaration of `CLOCK_REALTIME', and to 0 if
    you don't. */
-#define CLOCK_REALTIME 0
+#define HAVE_DECL_CLOCK_REALTIME 0
 
 /* Define to 1 if you have the declaration of `CLOCK_UPTIME', and to 0 if you
    don't. */
@@ -61,6 +61,10 @@
    you don't. */
 #define HAVE_DECL_VQ_VERYLOWDISK 1
 
+/* Define to 1 if you have the declaration of `VQ_SERVEREVENT', and to 0 if
+   you don't. */
+#define HAVE_DECL_VQ_SERVEREVENT 1
+
 /* Define to 1 if you have the declaration of `VQ_QUOTA', and to 0 if
  you don't. */
 #define HAVE_DECL_VQ_QUOTA 1
@@ -72,6 +76,18 @@
 /* Define to 1 if you have the declaration of `VQ_DESIRED_DISK', and to 0 if
  you don't. */
 #define HAVE_DECL_VQ_DESIRED_DISK 1
+
+/* Define to 1 if you have the declaration of `VQ_FREE_SPACE_CHANGE`, and to 0
+ * if you don't */
+#define HAVE_DECL_VQ_FREE_SPACE_CHANGE 1
+
+/* Define to 1 if you have the declaration of `VQ_PURGEABLE_SPACE_CHANGE`, and to 0
+ * if you don't */
+#define HAVE_DECL_VQ_PURGEABLE_SPACE_CHANGE 1
+
+/* Define to 1 if you have the declaration of `VQ_IDLE_PURGE_NOTIFY`, and to 0
+ * if you don't */
+#define HAVE_DECL_VQ_IDLE_PURGE_NOTIFY 1
 
 /* Define to 1 if you have the <dlfcn.h> header file. */
 #define HAVE_DLFCN_H 1
@@ -132,6 +148,9 @@
 
 /* Define to 1 if you have the `pthread_attr_setcpupercent_np' function. */
 #define HAVE_PTHREAD_ATTR_SETCPUPERCENT_NP 1
+
+/* Define to 1 if you have the `_pthread_workqueue_allow_send_signals' function. */
+#define HAVE__PTHREAD_WORKQUEUE_ALLOW_SEND_SIGNALS 1
 
 /* Define to 1 if you have the <pthread_machdep.h> header file. */
 #define HAVE_PTHREAD_MACHDEP_H 1
