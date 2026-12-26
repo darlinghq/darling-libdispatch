@@ -346,10 +346,15 @@ struct dispatch_queue_global_s _dispatch_root_queues[] = {
 	}
 #else /* DISPATCH_USE_COOPERATIVE_WORKQUEUE */
 	/* We initialize the rest of the fields in
-	 * _dispatch_cooperative_root_queue_init_fallback */
+	 * _dispatch_cooperative_root_queue_init_fallback. These are ordinary lanes,
+	 * so do_ref_cnt has to be a real count (an unused object has 1):
+	 * _dispatch_lane_push adds to it without looking for
+	 * DISPATCH_OBJECT_GLOBAL_REFCNT. */
 #define _DISPATCH_COOPERATIVE_ROOT_QUEUE_ENTRY(n, flags, ...)  \
 	[_DISPATCH_ROOT_QUEUE_IDX(n, flags)] = { \
 		.do_vtable = DISPATCH_VTABLE(queue_concurrent), \
+		.do_ref_cnt = 1, \
+		.do_xref_cnt = DISPATCH_OBJECT_GLOBAL_REFCNT, \
 		.dq_priority = flags | ((flags & DISPATCH_PRIORITY_FLAG_FALLBACK) ? \
 				_dispatch_priority_make_fallback(DISPATCH_QOS_##n) : \
 				_dispatch_priority_make(DISPATCH_QOS_##n, 0)), \
