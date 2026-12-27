@@ -296,7 +296,11 @@ firehose_buffer_update_limits_unlocked(firehose_buffer_t fb)
 	}
 	total = MAX(total, FIREHOSE_BUFFER_CHUNK_PREALLOCATED_COUNT);
 	if (!(fbb_flags & FIREHOSE_BUFFER_BANK_FLAG_LOW_MEMORY)) {
-		total = MAX(total, TARGET_OS_IPHONE ? 8 : 12);
+#if TARGET_OS_IPHONE || DISPATCH_TARGET_DK_EMBEDDED
+		total = MAX(total, 8);
+#else // TARGET_OS_IPHONE || DISPATCH_TARGET_DK_EMBEDDED
+		total = MAX(total, 12);
+#endif // TARGET_OS_IPHONE || DISPATCH_TARGET_DK_EMBEDDED
 	}
 
 	new = (firehose_bank_state_u) {
@@ -577,9 +581,8 @@ firehose_client_merge_updates(firehose_buffer_t fb, bool async_notif,
 
 #ifndef KERNEL
 void *
-firehose_buffer_get_logging_prefs(firehose_buffer_t fb, size_t *length)
+firehose_buffer_get_logging_prefs(mach_port_t sendp, size_t *length)
 {
-	mach_port_t sendp = fb->fb_header.fbh_logd_port;
 	mach_port_t mem_port = MACH_PORT_NULL;
 	mach_vm_size_t size = 0;
 	mach_vm_address_t addr = 0;
@@ -1153,18 +1156,38 @@ firehose_buffer_ring_enqueue(firehose_buffer_t fb, firehose_chunk_ref_t ref)
 		// a thread being preempted here for GEN_MASK worth of ring rotations,
 		// it could lead to the cmpxchg succeed, and have a bogus enqueue
 		// (confused enqueuer)
+#if FIREHOSE_YIELD_TO_ENQUEUER
+		_dispatch_set_enqueuer_for(fbh_ring_head);
+#endif // FIREHOSE_YIELD_TO_ENQUEUER
 		if (likely(os_atomic_cmpxchgv(&fbh_ring[idx], gen, gen | ref, &dummy,
 				relaxed))) {
 			if (likely(os_atomic_cmpxchgv(fbh_ring_head, head, head + 1,
 					&head, release))) {
 				__firehose_critical_region_leave();
+#if FIREHOSE_YIELD_TO_ENQUEUER
+				_dispatch_clear_enqueuer();
+#endif // FIREHOSE_YIELD_TO_ENQUEUER
 				break;
 			}
 			// this thread is a confused enqueuer, need to undo enqueue
 			os_atomic_store(&fbh_ring[idx], gen, relaxed);
+#if FIREHOSE_YIELD_TO_ENQUEUER
+			_dispatch_clear_enqueuer();
+#endif // FIREHOSE_YIELD_TO_ENQUEUER
 			continue;
 		}
 
+#if FIREHOSE_YIELD_TO_ENQUEUER
+		_dispatch_clear_enqueuer();
+		_dispatch_wait_for_enqueuer_until(fbh_ring_head, ({
+			// wait until either the head moves (another enqueuer is done)
+			// or (not very likely) a recycler is very slow
+			// or (very unlikely) the confused thread undoes its enqueue
+			uint16_t old_head = head;
+			head = *fbh_ring_head;
+			head != old_head || fbh_ring[idx] == gen;
+		}));
+#else
 		_dispatch_wait_until(({
 			// wait until either the head moves (another enqueuer is done)
 			// or (not very likely) a recycler is very slow
@@ -1173,13 +1196,11 @@ firehose_buffer_ring_enqueue(firehose_buffer_t fb, firehose_chunk_ref_t ref)
 			head = *fbh_ring_head;
 			head != old_head || fbh_ring[idx] == gen;
 		}));
+#endif // FIREHOSE_YIELD_TO_ENQUEUER
 	}
 
-	pthread_priority_t pp = fc_pos.fcp_qos;
-	pp <<= _PTHREAD_PRIORITY_QOS_CLASS_SHIFT;
-	firehose_client_send_push_async(fb, _pthread_qos_class_decode(pp, NULL, NULL),
-			for_io);
-#endif
+	firehose_client_send_push_async(fb, QOS_CLASS_UNSPECIFIED, for_io);
+#endif // KERNEL
 }
 
 #ifndef KERNEL

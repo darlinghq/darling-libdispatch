@@ -53,6 +53,11 @@ _dispatch_client_callout4(void *ctxt, dispatch_mach_reason_t reason,
 		dispatch_mach_handler_function_t f);
 #endif // HAVE_MACH
 
+typedef void (*dispatch_apply_attr_function_t)(void *, size_t, size_t);
+
+DISPATCH_NOTHROW void
+_dispatch_client_callout3_a(void *ctxt, size_t i, size_t w, dispatch_apply_attr_function_t f);
+
 #else // !DISPATCH_USE_CLIENT_CALLOUT
 
 DISPATCH_ALWAYS_INLINE
@@ -87,6 +92,13 @@ _dispatch_client_callout4(void *ctxt, dispatch_mach_reason_t reason,
 	return f(ctxt, reason, dmsg, error);
 }
 #endif // HAVE_MACH
+
+DISPATCH_ALWAYS_INLINE
+static inline void
+_dispatch_client_callout3_a(void *ctxt, size_t i, size_t w, void (*f)(void *, size_t))
+{
+	return f(ctxt, i, w);
+}
 
 #endif // !DISPATCH_USE_CLIENT_CALLOUT
 
@@ -175,7 +187,7 @@ _dispatch_object_is_barrier(dispatch_object_t dou)
 	if (dx_cluster(dou._do) != _DISPATCH_QUEUE_CLUSTER) {
 		return false;
 	}
-	dq_flags = os_atomic_load2o(dou._dq, dq_atomic_flags, relaxed);
+	dq_flags = os_atomic_load(&dou._dq->dq_atomic_flags, relaxed);
 	return dq_flags & DQF_BARRIER_BIT;
 }
 
@@ -225,7 +237,7 @@ static inline _os_object_t
 _os_object_retain_internal_n_inline(_os_object_t obj, int n)
 {
 	int ref_cnt = _os_object_refcnt_add_orig(obj, n);
-	if (unlikely(ref_cnt < 0)) {
+	if (unlikely(ref_cnt < 1)) {
 		_OS_OBJECT_CLIENT_CRASH("Resurrection of an object");
 	}
 	return obj;
@@ -236,7 +248,7 @@ static inline void
 _os_object_release_internal_n_no_dispose_inline(_os_object_t obj, int n)
 {
 	int ref_cnt = _os_object_refcnt_sub(obj, n);
-	if (likely(ref_cnt >= 0)) {
+	if (likely(ref_cnt >= 1)) {
 		return;
 	}
 	_OS_OBJECT_CLIENT_CRASH("Over-release of an object");
@@ -247,15 +259,15 @@ static inline void
 _os_object_release_internal_n_inline(_os_object_t obj, int n)
 {
 	int ref_cnt = _os_object_refcnt_sub(obj, n);
-	if (likely(ref_cnt >= 0)) {
+	if (likely(ref_cnt >= 1)) {
 		return;
 	}
-	if (unlikely(ref_cnt < -1)) {
+	if (unlikely(ref_cnt < 0)) {
 		_OS_OBJECT_CLIENT_CRASH("Over-release of an object");
 	}
 #if DISPATCH_DEBUG
 	int xref_cnt = obj->os_obj_xref_cnt;
-	if (unlikely(xref_cnt >= 0)) {
+	if (unlikely(xref_cnt >= 1)) {
 		DISPATCH_INTERNAL_CRASH(xref_cnt,
 				"Release while external references exist");
 	}
@@ -298,7 +310,7 @@ _dispatch_retain_n_unsafe(dispatch_object_t dou, int n)
 	// is as terse as possible (this window is a possible dequeuer starvation).
 	//
 	// Other code should use the safe variants at all times.
-	os_atomic_add2o(dou._os_obj, os_obj_ref_cnt, n, relaxed);
+	os_atomic_add(&dou._os_obj->os_obj_ref_cnt, n, relaxed);
 }
 
 DISPATCH_ALWAYS_INLINE_NDEBUG
@@ -375,7 +387,7 @@ DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_queue_retain_storage(dispatch_queue_class_t dqu)
 {
-	int ref_cnt = os_atomic_inc2o(dqu._dq, dq_sref_cnt, relaxed);
+	int ref_cnt = os_atomic_inc(&dqu._dq->dq_sref_cnt, relaxed);
 	if (unlikely(ref_cnt <= 0)) {
 		_OS_OBJECT_CLIENT_CRASH("Resurrection of an object");
 	}
@@ -385,11 +397,11 @@ DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_queue_release_storage(dispatch_queue_class_t dqu)
 {
-	// this refcount only delays the _dispatch_object_dealloc() and there's no
-	// need for visibility wrt to the allocation, the internal refcount already
-	// gives us that, and the object becomes immutable after the last internal
-	// refcount release.
-	int ref_cnt = os_atomic_dec2o(dqu._dq, dq_sref_cnt, relaxed);
+	// this refcount only delays the dx_dealloc() and there's no need for
+	// visibility wrt to the allocation, the internal refcount already gives us
+	// that, and the object becomes immutable after the last internal refcount
+	// release.
+	int ref_cnt = os_atomic_dec(&dqu._dq->dq_sref_cnt, relaxed);
 	if (unlikely(ref_cnt >= 0)) {
 		return;
 	}
@@ -397,7 +409,7 @@ _dispatch_queue_release_storage(dispatch_queue_class_t dqu)
 		_OS_OBJECT_CLIENT_CRASH("Over-release of an object");
 	}
 	dqu._dq->dq_state = 0xdead000000000000;
-	_dispatch_object_dealloc(dqu._dq);
+	dx_dealloc(dqu._dq);
 }
 
 DISPATCH_ALWAYS_INLINE DISPATCH_NONNULL_ALL
@@ -406,7 +418,7 @@ _dispatch_object_set_target_queue_inline(dispatch_object_t dou,
 		dispatch_queue_t tq)
 {
 	_dispatch_retain(tq);
-	tq = os_atomic_xchg2o(dou._do, do_targetq, tq, release);
+	tq = os_atomic_xchg(&dou._do->do_targetq, tq, release);
 	if (tq) _dispatch_release(tq);
 }
 
@@ -634,7 +646,7 @@ DISPATCH_ALWAYS_INLINE
 static inline dispatch_queue_flags_t
 _dispatch_queue_atomic_flags(dispatch_queue_class_t dqu)
 {
-	return os_atomic_load2o(dqu._dq, dq_atomic_flags, relaxed);
+	return os_atomic_load(&dqu._dq->dq_atomic_flags, relaxed);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -642,7 +654,7 @@ static inline dispatch_queue_flags_t
 _dispatch_queue_atomic_flags_set(dispatch_queue_class_t dqu,
 		dispatch_queue_flags_t bits)
 {
-	return os_atomic_or2o(dqu._dq, dq_atomic_flags, bits, relaxed);
+	return os_atomic_or(&dqu._dq->dq_atomic_flags, bits, relaxed);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -651,7 +663,7 @@ _dispatch_queue_atomic_flags_set_and_clear_orig(dispatch_queue_class_t dqu,
 		dispatch_queue_flags_t add_bits, dispatch_queue_flags_t clr_bits)
 {
 	dispatch_queue_flags_t oflags, nflags;
-	os_atomic_rmw_loop2o(dqu._dq, dq_atomic_flags, oflags, nflags, relaxed, {
+	os_atomic_rmw_loop(&dqu._dq->dq_atomic_flags, oflags, nflags, relaxed, {
 		nflags = (oflags | add_bits) & ~clr_bits;
 		if (nflags == oflags) os_atomic_rmw_loop_give_up(return oflags);
 	});
@@ -664,7 +676,7 @@ _dispatch_queue_atomic_flags_set_and_clear(dispatch_queue_class_t dqu,
 		dispatch_queue_flags_t add_bits, dispatch_queue_flags_t clr_bits)
 {
 	dispatch_queue_flags_t oflags, nflags;
-	os_atomic_rmw_loop2o(dqu._dq, dq_atomic_flags, oflags, nflags, relaxed, {
+	os_atomic_rmw_loop(&dqu._dq->dq_atomic_flags, oflags, nflags, relaxed, {
 		nflags = (oflags | add_bits) & ~clr_bits;
 		if (nflags == oflags) os_atomic_rmw_loop_give_up(return oflags);
 	});
@@ -676,7 +688,15 @@ static inline dispatch_queue_flags_t
 _dispatch_queue_atomic_flags_set_orig(dispatch_queue_class_t dqu,
 		dispatch_queue_flags_t bits)
 {
-	return os_atomic_or_orig2o(dqu._dq, dq_atomic_flags, bits, relaxed);
+	return os_atomic_or_orig(&dqu._dq->dq_atomic_flags, bits, relaxed);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline dispatch_queue_flags_t
+_dispatch_queue_atomic_flags_set_orig_release(dispatch_queue_class_t dqu,
+		dispatch_queue_flags_t bits)
+{
+	return os_atomic_or_orig(&dqu._dq->dq_atomic_flags, bits, release);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -684,7 +704,15 @@ static inline dispatch_queue_flags_t
 _dispatch_queue_atomic_flags_clear(dispatch_queue_class_t dqu,
 		dispatch_queue_flags_t bits)
 {
-	return os_atomic_and2o(dqu._dq, dq_atomic_flags, ~bits, relaxed);
+	return os_atomic_and(&dqu._dq->dq_atomic_flags, ~bits, relaxed);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline dispatch_queue_flags_t
+_dispatch_queue_atomic_flags_clear_orig(dispatch_queue_class_t dqu,
+		dispatch_queue_flags_t bits)
+{
+	return os_atomic_and_orig(&dqu._dq->dq_atomic_flags, ~bits, relaxed);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -696,9 +724,33 @@ _dispatch_queue_is_thread_bound(dispatch_queue_class_t dqu)
 
 DISPATCH_ALWAYS_INLINE
 static inline bool
+_dispatch_queue_is_main_thread_bound(dispatch_queue_class_t dqu)
+{
+	return dx_type(dqu._dq) == DISPATCH_QUEUE_MAIN_TYPE &&
+			_dispatch_queue_is_thread_bound(dqu);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline bool
 _dispatch_queue_label_needs_free(dispatch_queue_class_t dqu)
 {
 	return _dispatch_queue_atomic_flags(dqu) & DQF_LABEL_NEEDS_FREE;
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline bool
+_dispatch_queue_targets_special_wlh(dispatch_queue_class_t dqu)
+{
+	return _dispatch_queue_atomic_flags(dqu) & DQF_TARGET_SPECIAL_WLH;
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline bool
+_dispatch_queue_targets_special_wlh_with_bound_thread(
+	dispatch_queue_class_t dqu)
+{
+	return _dispatch_queue_targets_special_wlh(dqu) &&
+		_dispatch_queue_is_thread_bound(dqu);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -922,7 +974,7 @@ _dq_state_is_suspended(uint64_t dq_state)
 	return dq_state & DISPATCH_QUEUE_SUSPEND_BITS_MASK;
 }
 #define DISPATCH_QUEUE_IS_SUSPENDED(x) \
-		_dq_state_is_suspended(os_atomic_load2o(x, dq_state, relaxed))
+		_dq_state_is_suspended(os_atomic_load(&x->dq_state, relaxed))
 
 DISPATCH_ALWAYS_INLINE
 static inline bool
@@ -1090,7 +1142,7 @@ _dq_state_drain_owner(uint64_t dq_state)
 	return _dispatch_lock_owner((dispatch_lock)dq_state);
 }
 #define DISPATCH_QUEUE_DRAIN_OWNER(dq) \
-	_dq_state_drain_owner(os_atomic_load2o(dq, dq_state, relaxed))
+	_dq_state_drain_owner(os_atomic_load(&dq->dq_state, relaxed))
 
 DISPATCH_ALWAYS_INLINE
 static inline bool
@@ -1181,7 +1233,7 @@ DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_queue_setter_assert_inactive(dispatch_queue_class_t dq)
 {
-	uint64_t dq_state = os_atomic_load2o(dq._dq, dq_state, relaxed);
+	uint64_t dq_state = os_atomic_load(&dq._dq->dq_state, relaxed);
 	if (likely(_dq_state_is_inactive(dq_state))) return;
 #ifndef __LP64__
 	dq_state >>= 32;
@@ -1212,7 +1264,7 @@ _dispatch_queue_init(dispatch_queue_class_t dqu, dispatch_queue_flags_t dqf,
 	dq_state |= initial_state_bits;
 	dq->do_next = DISPATCH_OBJECT_LISTLESS;
 	dqf |= DQF_WIDTH(width);
-	os_atomic_store2o(dq, dq_atomic_flags, dqf, relaxed);
+	os_atomic_store(&dq->dq_atomic_flags, dqf, relaxed);
 	dq->dq_state = dq_state;
 	dq->dq_serialnum =
 			os_atomic_inc_orig(&_dispatch_queue_serial_numbers, relaxed);
@@ -1234,7 +1286,7 @@ _dispatch_lane_try_inactive_suspend(dispatch_lane_class_t dqu)
 {
 	uint64_t old_state, new_state;
 
-	(void)os_atomic_rmw_loop2o(dqu._dl, dq_state, old_state, new_state, relaxed, {
+	(void)os_atomic_rmw_loop(&dqu._dl->dq_state, old_state, new_state, relaxed, {
 		if (unlikely(!_dq_state_is_inactive(old_state))) {
 			os_atomic_rmw_loop_give_up(return false);
 		}
@@ -1304,7 +1356,7 @@ _dispatch_queue_drain_try_lock(dispatch_queue_t dq,
 
 	dispatch_qos_t oq_floor = _dispatch_get_basepri_override_qos_floor();
 retry:
-	os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, acquire, {
+	os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, acquire, {
 		new_state = old_state;
 		if (likely(!(old_state & lock_fail_mask))) {
 			if (unlikely(_dq_state_needs_lock_override(old_state, oq_floor))) {
@@ -1351,7 +1403,7 @@ _dispatch_queue_drain_try_lock_wlh(dispatch_queue_t dq, uint64_t *dq_state)
 	uint64_t lock_bits = _dispatch_lock_value_for_self() |
 			DISPATCH_QUEUE_WIDTH_FULL_BIT | DISPATCH_QUEUE_IN_BARRIER;
 
-	os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, acquire, {
+	os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, acquire, {
 		new_state = old_state;
 		if (unlikely(_dq_state_is_suspended(old_state))) {
 			new_state &= ~DISPATCH_QUEUE_ENQUEUED;
@@ -1403,7 +1455,7 @@ _dispatch_queue_try_acquire_barrier_sync_and_suspend(dispatch_lane_t dq,
 			(suspend_count * DISPATCH_QUEUE_SUSPEND_INTERVAL);
 	uint64_t old_state, new_state;
 
-	return os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, acquire, {
+	return os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, acquire, {
 		uint64_t role = old_state & DISPATCH_QUEUE_ROLE_MASK;
 		if (old_state != (init | role)) {
 			os_atomic_rmw_loop_give_up(break);
@@ -1431,7 +1483,7 @@ DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_queue_reserve_sync_width(dispatch_lane_t dq)
 {
-	os_atomic_add2o(dq, dq_state, DISPATCH_QUEUE_WIDTH_INTERVAL, relaxed);
+	os_atomic_add(&dq->dq_state, DISPATCH_QUEUE_WIDTH_INTERVAL, relaxed);
 }
 
 /* Used by _dispatch_sync on non-serial queues
@@ -1453,7 +1505,7 @@ _dispatch_queue_try_reserve_sync_width(dispatch_lane_t dq)
 		return false;
 	}
 
-	return os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, relaxed, {
+	return os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, relaxed, {
 		if (unlikely(!_dq_state_is_sync_runnable(old_state)) ||
 				_dq_state_is_dirty(old_state) ||
 				_dq_state_has_pending_barrier(old_state)) {
@@ -1474,7 +1526,7 @@ _dispatch_queue_try_acquire_async(dispatch_lane_t dq)
 {
 	uint64_t old_state, new_state;
 
-	return os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, acquire, {
+	return os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, acquire, {
 		if (unlikely(!_dq_state_is_runnable(old_state) ||
 				_dq_state_is_dirty(old_state) ||
 				_dq_state_has_pending_barrier(old_state))) {
@@ -1502,7 +1554,7 @@ _dispatch_queue_try_upgrade_full_width(dispatch_lane_t dq, uint64_t owned)
 	uint64_t pending_barrier_width = DISPATCH_QUEUE_PENDING_BARRIER +
 			(dq->dq_width - 1) * DISPATCH_QUEUE_WIDTH_INTERVAL;
 
-	os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, acquire, {
+	os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, acquire, {
 		new_state = old_state - owned;
 		if (likely(!_dq_state_has_pending_barrier(old_state))) {
 			new_state += pending_barrier_width;
@@ -1554,7 +1606,7 @@ _dispatch_queue_drain_try_unlock(dispatch_queue_t dq, uint64_t owned, bool done)
 {
 	uint64_t old_state, new_state;
 
-	os_atomic_rmw_loop2o(dq, dq_state, old_state, new_state, release, {
+	os_atomic_rmw_loop(&dq->dq_state, old_state, new_state, release, {
 		new_state  = old_state - owned;
 		new_state &= ~DISPATCH_QUEUE_DRAIN_UNLOCK_MASK;
 		if (unlikely(_dq_state_is_suspended(old_state))) {
@@ -1565,7 +1617,7 @@ _dispatch_queue_drain_try_unlock(dispatch_queue_t dq, uint64_t owned, bool done)
 				// what the enqueuer that set DIRTY has done.
 				// the xor generates better assembly as DISPATCH_QUEUE_DIRTY
 				// is already in a register
-				os_atomic_xor2o(dq, dq_state, DISPATCH_QUEUE_DIRTY, acquire);
+				os_atomic_xor(&dq->dq_state, DISPATCH_QUEUE_DIRTY, acquire);
 				return false;
 			});
 		} else if (likely(done)) {
@@ -1582,6 +1634,15 @@ _dispatch_queue_drain_try_unlock(dispatch_queue_t dq, uint64_t owned, bool done)
 	return true;
 }
 
+DISPATCH_ALWAYS_INLINE
+static inline
+dispatch_swift_job_invoke_flags_t
+_dispatch_invoke_flags_to_swift_invoke_flags(dispatch_invoke_flags_t invoke_flags)
+{
+	return (invoke_flags & DISPATCH_INVOKE_COOPERATIVE_DRAIN) ?
+			DISPATCH_SWIFT_JOB_INVOKE_COOPERATIVE : DISPATCH_SWIFT_JOB_INVOKE_NONE;
+}
+
 /*
  * Clears UNCONTENDED_SYNC and RECEIVED_SYNC_WAIT
  */
@@ -1591,7 +1652,33 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 {
 	uint64_t clearbits = DISPATCH_QUEUE_RECEIVED_SYNC_WAIT |
 			DISPATCH_QUEUE_UNCONTENDED_SYNC;
-	os_atomic_and2o(dq, dq_state, ~clearbits, relaxed);
+	os_atomic_and(&dq->dq_state, ~clearbits, relaxed);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline
+dispatch_qos_t
+_dispatch_qos_from_ptr(void *tail)
+{
+	return (dispatch_qos_t)(((uintptr_t)tail & DISPATCH_QOS_MASK) << DISPATCH_QOS_SHIFT);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline void *
+_dispatch_drop_qos_from_ptr(void *tail)
+{
+	return (void *)((uintptr_t)tail & ~DISPATCH_QOS_MASK);
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline void *
+_dispatch_merge_max_qos_to_ptr(void *new_tail, void *old_tail,
+		dispatch_qos_t self)
+{
+	dispatch_qos_t qos = MAX(self, _dispatch_qos_from_ptr(old_tail)) >> DISPATCH_QOS_SHIFT;
+	dispatch_assert(((uintptr_t)new_tail & DISPATCH_QOS_MASK) == 0);
+	dispatch_assert(!(qos & ~DISPATCH_QOS_MASK));
+	return (void *)((uintptr_t)new_tail | qos);
 }
 
 #pragma mark -
@@ -1608,10 +1695,12 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 // Multi Producer calls, can be used safely concurrently
 //
 
-// Returns true when the queue was empty and the head must be set
+// Returns true when the queue was empty and the head must be set. xchg with
+// release forces visibility of updates to the item before update to the tail
 #define os_mpsc_push_update_tail(Q, tail, _o_next)  ({ \
 		os_mpsc_node_type(Q) _tl = (tail); \
-		os_atomic_store2o(_tl, _o_next, NULL, relaxed); \
+		os_atomic_store(&_tl->_o_next, NULL, relaxed); \
+		_dispatch_set_enqueuer_for(_os_mpsc_tail Q); \
 		os_atomic_xchg(_os_mpsc_tail Q, _tl, release); \
 	})
 
@@ -1620,10 +1709,11 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 #define os_mpsc_push_update_prev(Q, prev, head, _o_next)  ({ \
 		os_mpsc_node_type(Q) _prev = (prev); \
 		if (likely(_prev)) { \
-			(void)os_atomic_store2o(_prev, _o_next, (head), relaxed); \
+			(void)os_atomic_store(&_prev->_o_next, (head), relaxed); \
 		} else { \
 			(void)os_atomic_store(_os_mpsc_head Q, (head), relaxed); \
 		} \
+		_dispatch_clear_enqueuer(); \
 	})
 
 #define os_mpsc_push_list(Q, head, tail, _o_next)  ({ \
@@ -1633,10 +1723,39 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 		os_mpsc_push_was_empty(_token); \
 	})
 
-// Returns true when the queue was empty and the head must be set
+// Returns true when the queue was empty. This macro sets head if the list was
+// previously empty
 #define os_mpsc_push_item(Q, tail, _o_next)  ({ \
 		os_mpsc_node_type(Q) _tail = (tail); \
 		os_mpsc_push_list(Q, _tail, _tail, _o_next); \
+	})
+
+// These calls merge a monotonically-increasing QoS into the tail pointer to
+// allow redriving when the current enqueuer runs at a higher QoS than all the
+// previous enqueuers
+#define os_mpsc_push_update_tail_with_qos(Q, tail, _o_next, qos) ({ \
+		os_mpsc_node_type(Q) _tl = (tail); \
+		os_atomic_store(&_tl->_o_next, NULL, relaxed); \
+		_dispatch_set_enqueuer_for(_os_mpsc_tail Q); \
+		os_mpsc_node_type(Q) _old, _new; \
+		os_atomic_rmw_loop(_os_mpsc_tail Q, _old, _new, release, { \
+			_new = _dispatch_merge_max_qos_to_ptr(_tl, _old, qos); \
+		}); \
+		_old; \
+	})
+
+#define  os_mpsc_push_list_with_qos(Q, head, tail, _o_next, qos) ({ \
+		os_mpsc_node_type(Q) _token; \
+		_token = os_mpsc_push_update_tail_with_qos(Q, tail, _o_next, qos); \
+		os_mpsc_push_update_prev(Q, _dispatch_drop_qos_from_ptr(_token), head, _o_next); \
+		_token; \
+	})
+
+// Returns the previous value of Q->tail, which can be compared with NULL or
+// passed to _dispatch_qos_from_ptr to get the max previous enqueuer QoS
+#define os_mpsc_push_item_with_qos(Q, tail, _o_next, qos) ({ \
+		os_mpsc_node_type(Q) _tail = (tail); \
+		os_mpsc_push_list_with_qos(Q, _tail, _tail, _o_next, (qos)); \
 	})
 
 //
@@ -1651,42 +1770,57 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 		os_mpsc_node_type(Q) _node; \
 		_node = os_atomic_load(__n, dependency); \
 		if (unlikely(_node == NULL)) { \
-			_node = _dispatch_wait_for_enqueuer((void **)__n); \
+			_node = _dispatch_wait_for_enqueuer((void **)__n,  \
+					(void **) _os_mpsc_tail Q); \
 		} \
 		_node; \
 	})
 
-#define os_mpsc_get_next(_n, _o_next)  ({ \
+#define os_mpsc_get_next(_n, _o_next, tailp)  ({ \
 		__typeof__(_n) __n = (_n); \
 		_os_atomic_basetypeof(&__n->_o_next) _node; \
 		_node = os_atomic_load(&__n->_o_next, dependency); \
 		if (unlikely(_node == NULL)) { \
-			_node = _dispatch_wait_for_enqueuer((void **)&__n->_o_next); \
+			_node = _dispatch_wait_for_enqueuer((void **)&__n->_o_next, \
+					(void **) tailp); \
 		} \
 		_node; \
 	})
 
 #define os_mpsc_pop_head(Q, head, _o_next)  ({ \
-		os_mpsc_node_type(Q) _head = (head), _n; \
-		_n = os_atomic_load2o(_head, _o_next, dependency); \
+		os_mpsc_node_type(Q) _head = (head), _n, _nt, _ot; \
+		_n = os_atomic_load(&_head->_o_next, dependency); \
 		os_atomic_store(_os_mpsc_head Q, _n, relaxed); \
 		/* 22708742: set tail to NULL with release, so that NULL write */ \
 		/* to head above doesn't clobber head from concurrent enqueuer */ \
-		if (unlikely(!_n && \
-				!os_atomic_cmpxchg(_os_mpsc_tail Q, _head, NULL, release))) { \
-			_n = os_mpsc_get_next(_head, _o_next); \
-			os_atomic_store(_os_mpsc_head Q, _n, relaxed); \
+		if (unlikely(!_n)) { \
+			/* 137564095: we need to load from _tailp with a dependency */ \
+			/* on _n, so that if we observe a different value in _tailp */ \
+			/* than we previously saw in head, we know that tail has */ \
+			/* been updated, not that our tail observation is stale */ \
+			__typeof__(_os_mpsc_tail Q) _tailp; \
+			_tailp = os_atomic_inject_dependency(_os_mpsc_tail Q, _n); \
+			os_atomic_rmw_loop(_tailp, _ot, _nt, release, { \
+				if (_head == _dispatch_drop_qos_from_ptr(_ot)) { \
+					_nt = NULL; \
+				} else { \
+					os_atomic_rmw_loop_give_up({ \
+						_n = os_mpsc_get_next(_head, _o_next, _os_mpsc_tail Q); \
+						os_atomic_store(_os_mpsc_head Q, _n, relaxed); \
+					}); \
+				} \
+			}); \
 		} \
 		_n; \
 	})
 
 #define os_mpsc_undo_pop_list(Q, head, tail, next, _o_next)  ({ \
 		os_mpsc_node_type(Q) _hd = (head), _tl = (tail), _n = (next); \
-		os_atomic_store2o(_tl, _o_next, _n, relaxed); \
+		os_atomic_store(&_tl->_o_next, _n, relaxed); \
 		if (unlikely(!_n && \
 				!os_atomic_cmpxchg(_os_mpsc_tail Q, NULL, _tl, release))) { \
 			_n = os_mpsc_get_head(Q); \
-			os_atomic_store2o(_tl, _o_next, _n, relaxed); \
+			os_atomic_store(&_tl->_o_next, _n, relaxed); \
 		} \
 		os_atomic_store(_os_mpsc_head Q, _hd, relaxed); \
 	})
@@ -1701,19 +1835,14 @@ _dispatch_queue_move_to_contended_sync(dispatch_queue_t dq)
 		os_atomic_store(_os_mpsc_head Q, NULL, relaxed); \
 		/* 22708742: set tail to NULL with release, so that NULL write */ \
 		/* to head above doesn't clobber head from concurrent enqueuer */ \
-		*(tail) = os_atomic_xchg(_os_mpsc_tail Q, NULL, release); \
+		*(tail) = _dispatch_drop_qos_from_ptr(os_atomic_xchg(_os_mpsc_tail Q, NULL, release)); \
 		_head; \
 	})
 
 #define os_mpsc_pop_snapshot_head(head, tail, _o_next) ({ \
 		__typeof__(head) _head = (head), _tail = (tail), _n = NULL; \
-		if (_head != _tail) _n = os_mpsc_get_next(_head, _o_next); \
+		if (_head != _tail) _n = os_mpsc_get_next(_head, _o_next, NULL); \
 		_n; \
-	})
-
-#define os_mpsc_prepend(Q, head, tail, _o_next)  ({ \
-		os_mpsc_node_type(Q) _n = os_atomic_load(_os_mpsc_head Q, relaxed); \
-		os_mpsc_undo_pop_list(Q, head, tail, _n, _o_next); \
 	})
 
 #pragma mark -
@@ -1818,7 +1947,7 @@ _dispatch_root_queue_push_inline(dispatch_queue_global_t dq,
 {
 	struct dispatch_object_s *hd = _head._do, *tl = _tail._do;
 	if (unlikely(os_mpsc_push_list(os_mpsc(dq, dq_items), hd, tl, do_next))) {
-		return _dispatch_root_queue_poke(dq, n, 0);
+		return _dispatch_root_queue_poke_and_wakeup(dq, n, 0);
 	}
 }
 
@@ -1827,8 +1956,9 @@ _dispatch_root_queue_push_inline(dispatch_queue_global_t dq,
 DISPATCH_ALWAYS_INLINE
 static inline void
 _dispatch_queue_push_queue(dispatch_queue_t tq, dispatch_queue_class_t dq,
-		uint64_t dq_state)
+		uint64_t dq_state, dispatch_wakeup_flags_t flags)
 {
+	dispatch_assert(flags & DISPATCH_EVENT_LOOP_CONSUME_2);
 #if DISPATCH_USE_KEVENT_WORKLOOP
 	if (likely(_dq_state_is_base_wlh(dq_state))) {
 		_dispatch_trace_runtime_event(worker_request, dq._dq, 1);
@@ -1923,7 +2053,7 @@ attempt_running_slow_head:
 			// Either dc is set, which is a deferred invoke case
 			//
 			// or only tq is and it means a reenqueue is required, because of:
-			// a retarget, a suspension, or a width change.
+			// a retarget, a suspension, a width change or narrowing.
 			//
 			// In both cases, we want to bypass the check for DIRTY.
 			// That may cause us to leave DIRTY in place but all drain lock
@@ -1932,6 +2062,12 @@ attempt_running_slow_head:
 				tq == DISPATCH_QUEUE_WAKEUP_NONE)) {
 			tq = _dispatch_queue_get_current();
 			if (dx_hastypeflag(tq, QUEUE_ROOT) || !owning) {
+				// rdar://122559793: Some invoke targets (e.g.
+				// _dispatch_lane_drain) optimize out certain checks when
+				// invoking the first item. These checks need to be run if the
+				// object is invoked a second time, so we indicate to the
+				// invoke target that it's being invoked again via this flag
+				flags |= DISPATCH_INVOKE_AGAIN;
 				goto attempt_running_slow_head;
 			}
 			DISPATCH_COMPILER_CAN_ASSUME(tq != DISPATCH_QUEUE_WAKEUP_NONE);
@@ -1961,17 +2097,20 @@ _dispatch_queue_class_probe(dispatch_lane_class_t dqu)
 	struct dispatch_object_s *tail;
 	// seq_cst wrt atomic store to dq_state <rdar://problem/14637483>
 	// seq_cst wrt atomic store to dq_flags <rdar://problem/22623242>
-	tail = os_atomic_load2o(dqu._dl, dq_items_tail, ordered);
+	tail = os_atomic_load(&dqu._dl->dq_items_tail, ordered);
 	return unlikely(tail != NULL);
 }
 
 extern const struct dispatch_queue_global_s _dispatch_custom_workloop_root_queue;
+extern const struct dispatch_queue_global_s _dispatch_custom_workloop_overcommit_root_queue;
 
 DISPATCH_ALWAYS_INLINE DISPATCH_CONST
 inline bool
 _dispatch_is_custom_pri_workloop(dispatch_queue_t dq)
 {
-	return (dq->do_targetq) == (dispatch_queue_t) _dispatch_custom_workloop_root_queue._as_dq;
+	return
+	(((dq->do_targetq) == (dispatch_queue_t) _dispatch_custom_workloop_root_queue._as_dq) ||
+	((dq->do_targetq) == (dispatch_queue_t) _dispatch_custom_workloop_overcommit_root_queue._as_dq));
 }
 
 DISPATCH_ALWAYS_INLINE DISPATCH_CONST
@@ -1982,9 +2121,37 @@ _dispatch_is_in_root_queues_array(dispatch_queue_class_t dqu)
 			(dqu._dgq < _dispatch_root_queues + _DISPATCH_ROOT_QUEUE_IDX_COUNT);
 }
 
+DISPATCH_ALWAYS_INLINE
+static inline bool
+_dispatch_queue_is_cooperative(dispatch_queue_class_t dqu)
+{
+	return (dqu._dgq)->dq_priority & DISPATCH_PRIORITY_FLAG_COOPERATIVE;
+}
+
+DISPATCH_ALWAYS_INLINE
+static inline bool
+_dispatch_object_supported_on_cooperative_queue(dispatch_object_t dou)
+{
+	/* We only allow enqueueing of objects of a few types on the cooperative
+	 * pool:
+	 *
+	 * (a) continuations
+	 * (b) swift jobs
+	 * (c) kevent timer sources
+	 */
+	if (_dispatch_object_has_vtable(dou)) {
+		return (dx_type(dou._do) == DISPATCH_SWIFT_JOB_TYPE) ||
+			((dx_metatype(dou._do) == _DISPATCH_SOURCE_TYPE) &&
+			_dispatch_source_is_timer(dou._ds));
+	} else {
+		return true;
+	}
+}
+
+
 DISPATCH_ALWAYS_INLINE DISPATCH_CONST
 static inline dispatch_queue_global_t
-_dispatch_get_root_queue(dispatch_qos_t qos, bool overcommit)
+_dispatch_get_root_queue(dispatch_qos_t qos, uintptr_t flags)
 {
 #ifdef DARLING
 	if (qos == 0) {
@@ -1997,7 +2164,14 @@ _dispatch_get_root_queue(dispatch_qos_t qos, bool overcommit)
 		DISPATCH_CLIENT_CRASH(qos, "Corrupted priority");
 	}
 #endif
-	return &_dispatch_root_queues[2 * (qos - 1) + overcommit];
+	unsigned int add_on = 0;
+	if (flags & DISPATCH_QUEUE_OVERCOMMIT) {
+		add_on = DISPATCH_ROOT_QUEUE_IDX_OFFSET_OVERCOMMIT;
+	} else if (flags & DISPATCH_QUEUE_COOPERATIVE) {
+		add_on = DISPATCH_ROOT_QUEUE_IDX_OFFSET_COOPERATIVE;
+	}
+
+	return &_dispatch_root_queues[3 * (qos - 1) + add_on];
 }
 
 #define _dispatch_get_default_queue(overcommit) \
@@ -2010,8 +2184,15 @@ _dispatch_queue_set_bound_thread(dispatch_queue_class_t dqu)
 {
 	// Tag thread-bound queues with the owning thread
 	dispatch_assert(_dispatch_queue_is_thread_bound(dqu));
+
+	// This is used by traditional usecases of thread bound queues such as
+	// main queue or _dispatch_runloop_root_queue_create_4CF.
+	// See dispatch_workloop_set_uses_bound_thread for other usecases of
+	// DQF_THREAD_BOUND.
+	dispatch_assert(!_dispatch_queue_targets_special_wlh(dqu));
+
 	uint64_t old_state, new_state;
-	os_atomic_rmw_loop2o(dqu._dq, dq_state, old_state, new_state, relaxed, {
+	os_atomic_rmw_loop(&dqu._dq->dq_state, old_state, new_state, relaxed, {
 		new_state = old_state;
 		new_state &= ~DISPATCH_QUEUE_DRAIN_OWNER_MASK;
 		new_state |= _dispatch_lock_value_for_self();
@@ -2023,7 +2204,14 @@ static inline void
 _dispatch_queue_clear_bound_thread(dispatch_queue_class_t dqu)
 {
 	dispatch_assert(_dispatch_queue_is_thread_bound(dqu));
-	os_atomic_and2o(dqu._dq, dq_state,
+
+	// This is used by traditional usecases of thread bound queues such as
+	// main queue or _dispatch_runloop_root_queue_create_4CF.
+	// See dispatch_workloop_set_uses_bound_thread for other usecases of
+	// DQF_THREAD_BOUND.
+	dispatch_assert(!_dispatch_queue_targets_special_wlh(dqu));
+
+	os_atomic_and(&dqu._dq->dq_state,
 			~DISPATCH_QUEUE_DRAIN_OWNER_MASK, relaxed);
 }
 
@@ -2081,8 +2269,18 @@ _dispatch_get_basepri_override_qos_floor(void)
 {
 	dispatch_priority_t dbp = _dispatch_get_basepri();
 	dispatch_qos_t qos = _dispatch_priority_qos(dbp);
+	// The fallback QoS is considered here because this function is only used in
+	// the path of taking the drain lock on dispatch objects and determining
+	// whether to self override or not. The fallback QoS therefore does factor
+	// in here since we want the current priority of the thread - whether that
+	// came from requested QoS, fallback QoS or override QoS.
+	//
+	// Otherwise, we could have a DEF thread (UN req with DEF fallback) trying
+	// to take the drain lock on a UT queue and applying a UT override on itself
+	// in the drain lock path when it doesn't need to.
+	dispatch_qos_t fallback_qos = _dispatch_priority_fallback_qos(dbp);
 	dispatch_qos_t oqos = _dispatch_priority_override_qos(dbp);
-	return MAX(qos, oqos);
+	return MAX(MAX(qos, fallback_qos), oqos);
 }
 
 DISPATCH_ALWAYS_INLINE
@@ -2128,7 +2326,7 @@ _dispatch_set_basepri(dispatch_priority_t dq_dbp)
 		dbp = dq_dbp & ~DISPATCH_PRIORITY_OVERRIDE_MASK;
 	} else if (dq_dbp & DISPATCH_PRIORITY_REQUESTED_MASK) {
 		dbp &= (DISPATCH_PRIORITY_OVERRIDE_MASK |
-				DISPATCH_PRIORITY_FLAG_OVERCOMMIT);
+				DISPATCH_PRIORITY_THREAD_TYPE_MASK);
 		dbp |= MAX(old_dbp & DISPATCH_PRIORITY_REQUESTED_MASK,
 				dq_dbp & DISPATCH_PRIORITY_REQUESTED_MASK);
 		if (_dispatch_priority_fallback_qos(dq_dbp) >
@@ -2200,11 +2398,10 @@ _dispatch_priority_adopt(pthread_priority_t pp, unsigned long flags)
 #if HAVE_PTHREAD_WORKQUEUE_QOS
 	dispatch_priority_t dbp = _dispatch_get_basepri();
 	pthread_priority_t basepp = _dispatch_priority_to_pp_strip_flags(dbp);
-	pthread_priority_t minbasepp = basepp &
-			~(pthread_priority_t)_PTHREAD_PRIORITY_PRIORITY_MASK;
+	pthread_priority_t minbasepp = _pthread_priority_strip_relpri(basepp);
 	bool enforce = (flags & DISPATCH_PRIORITY_ENFORCE) ||
 			(pp & _PTHREAD_PRIORITY_ENFORCE_FLAG);
-	pp &= ~_PTHREAD_PRIORITY_FLAGS_MASK;
+	pp = _pthread_priority_strip_all_flags(pp);
 
 	if (unlikely(!pp)) {
 		dispatch_qos_t fallback = _dispatch_priority_fallback_qos(dbp);
@@ -2243,24 +2440,29 @@ _dispatch_priority_compute_update(pthread_priority_t pp)
 {
 	dispatch_assert(pp != DISPATCH_NO_PRIORITY);
 	if (!_dispatch_set_qos_class_enabled) return 0;
-	// the priority in _dispatch_get_priority() only tracks manager-ness
-	// and overcommit, which is inherited from the current value for each update
-	// however if the priority had the NEEDS_UNBIND flag set we need to clear it
-	// the first chance we get
+	// the priority in _dispatch_get_priority() only tracks manager-ness and
+	// thread request type, which is inherited from the current value for each
+	// update however if the priority had the NEEDS_UNBIND flag set we need to
+	// clear it the first chance we get
 	//
 	// the manager bit is invalid input, but we keep it to get meaningful
 	// assertions in _dispatch_set_priority_and_voucher_slow()
-	pp &= _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG | ~_PTHREAD_PRIORITY_FLAGS_MASK;
+	pp = _pthread_priority_strip_flags(pp, ~_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG);
 	pthread_priority_t cur_priority = _dispatch_get_priority();
 	pthread_priority_t unbind = _PTHREAD_PRIORITY_NEEDS_UNBIND_FLAG;
-	pthread_priority_t overcommit = _PTHREAD_PRIORITY_OVERCOMMIT_FLAG;
+	pthread_priority_t thread_type = _PTHREAD_PRIORITY_THREAD_TYPE_MASK;
+
+	// The thread request type only matters if we have NEEDS_UNBIND. For the
+	// rest, we don't consider the thread request type when deciding if we need
+	// to consider changing current thread's priority.
+
 	if (unlikely(cur_priority & unbind)) {
-		// else we always need an update if the NEEDS_UNBIND flag is set
-		// the slow path in _dispatch_set_priority_and_voucher_slow() will
+		// if the NEEDS_UNBIND flag is set, we always need to update and take
+		// the slow path in _dispatch_set_priority_and_voucher_slow() which will
 		// adjust the priority further with the proper overcommitness
-		return pp ? pp : (cur_priority & ~unbind);
+		return pp ? pp : _pthread_priority_strip_flags(cur_priority, unbind);
 	} else {
-		cur_priority &= ~overcommit;
+		cur_priority = _pthread_priority_strip_flags(cur_priority, thread_type);
 	}
 	if (unlikely(pp != cur_priority)) return pp;
 	return 0;
@@ -2390,7 +2592,7 @@ _dispatch_priority_compute_propagated(pthread_priority_t pp,
 	if (flags & DISPATCH_PRIORITY_PROPAGATE_CURRENT) {
 		pp = _dispatch_get_priority();
 	}
-	pp &= ~_PTHREAD_PRIORITY_FLAGS_MASK;
+	pp = _pthread_priority_strip_all_flags(pp);
 	if (!(flags & DISPATCH_PRIORITY_PROPAGATE_FOR_SYNC_IPC) &&
 			pp > _dispatch_qos_to_pp(DISPATCH_QOS_USER_INITIATED)) {
 		// Cap QOS for propagation at user-initiated <rdar://16681262&16998036>
@@ -2445,8 +2647,8 @@ _dispatch_block_invoke_should_set_priority(dispatch_block_flags_t flags,
 	if ((flags & DISPATCH_BLOCK_HAS_PRIORITY)
 			&& ((flags & DISPATCH_BLOCK_ENFORCE_QOS_CLASS) ||
 			!(flags & DISPATCH_BLOCK_INHERIT_QOS_CLASS))) {
-		new_pri &= ~_PTHREAD_PRIORITY_FLAGS_MASK;
-		old_pri = _dispatch_get_priority() & ~_PTHREAD_PRIORITY_FLAGS_MASK;
+		new_pri = _pthread_priority_strip_all_flags(new_pri);
+		old_pri = _pthread_priority_strip_all_flags(_dispatch_get_priority());
 		if (old_pri && old_pri < new_pri) p = old_pri;
 	}
 	return p;
@@ -2600,21 +2802,6 @@ _dispatch_continuation_invoke_inline(dispatch_object_t dou,
 	_dispatch_perfmon_workitem_inc();
 }
 
-DISPATCH_ALWAYS_INLINE
-static inline void
-_dispatch_object_invoke_typed(dispatch_object_t dou,
-		dispatch_invoke_context_t dic, dispatch_invoke_flags_t flags)
-{
-	if (dx_type(dou._do) == _DISPATCH_SWIFT_JOB_TYPE) {
-		dispatch_swift_continuation_t job = (void *)dou._do;
-		/* This runtime has no cooperative pool. Ordinary dispatch flags and
-		 * invocation contexts are not part of the Swift job callback ABI. */
-		dx_invoke(job, NULL, 0);
-	} else {
-		dx_invoke(dou._dq, dic, flags);
-	}
-}
-
 DISPATCH_ALWAYS_INLINE_NDEBUG
 static inline void
 _dispatch_continuation_pop_inline(dispatch_object_t dou,
@@ -2626,7 +2813,12 @@ _dispatch_continuation_pop_inline(dispatch_object_t dou,
 	if (observer_hooks) observer_hooks->queue_will_execute(dqu._dq);
 	flags &= _DISPATCH_INVOKE_PROPAGATE_MASK;
 	if (_dispatch_object_has_vtable(dou)) {
-		_dispatch_object_invoke_typed(dou, dic, flags);
+		if (dx_type(dou._do) == DISPATCH_SWIFT_JOB_TYPE) {
+			dx_invoke(dou._dsjc, NULL,
+					_dispatch_invoke_flags_to_swift_invoke_flags(flags));
+		} else {
+			dx_invoke(dou._dq, dic, flags);
+		}
 	} else {
 		_dispatch_continuation_invoke_inline(dou, flags, dqu);
 	}

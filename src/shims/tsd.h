@@ -91,8 +91,25 @@ static const unsigned long dispatch_introspection_key = __PTK_LIBDISPATCH_KEY6;
 static const unsigned long dispatch_bcounter_key	= __PTK_LIBDISPATCH_KEY6;
 #endif
 static const unsigned long dispatch_wlh_key			= __PTK_LIBDISPATCH_KEY7;
-static const unsigned long dispatch_voucher_key		= __PTK_LIBDISPATCH_KEY8;
+static const unsigned long dispatch_voucher_key		= OS_VOUCHER_TSD_KEY;
 static const unsigned long dispatch_deferred_items_key = __PTK_LIBDISPATCH_KEY9;
+static const unsigned long dispatch_quantum_key = __PTK_LIBDISPATCH_KEY10;
+static const unsigned long dispatch_dsc_key = __PTK_LIBDISPATCH_KEY11;
+static const unsigned long dispatch_enqueue_key = __PTK_LIBDISPATCH_KEY12;
+
+#if __has_include(<os/tsd.h>)
+_Static_assert(__PTK_LIBDISPATCH_KEY13 == __TSD_MACH_MSG_AUX,
+		"libsyscall and libdispatch mach msgv TSD value mismatch");
+#endif
+static const unsigned long dispatch_msgv_aux_key = __PTK_LIBDISPATCH_KEY13;
+static const unsigned long dispatch_set_threadname_key = __PTK_LIBDISPATCH_KEY14;
+
+// It is important that os_workgroup_join_token_key & os_workgroup_key
+// appear in this order for the order of destruction.
+// The token_key destruction takes care of leaving the os workgroup tied up
+// with the token.
+static const unsigned long os_workgroup_join_token_key = __PTK_LIBDISPATCH_WORKGROUP_KEY0;
+static const unsigned long os_workgroup_key = __PTK_LIBDISPATCH_WORKGROUP_KEY1;
 
 DISPATCH_TSD_INLINE
 static inline void
@@ -150,6 +167,14 @@ struct dispatch_tsd {
 	void *dispatch_wlh_key;
 	void *dispatch_voucher_key;
 	void *dispatch_deferred_items_key;
+	void *dispatch_quantum_key;
+	void *dispatch_dsc_key;
+	void *dispatch_enqueue_key;
+	void *dispatch_msgv_aux_key;
+	void *dispatch_set_threadname_key;
+
+	void *os_workgroup_join_token_key;
+	void *os_workgroup_key;
 };
 
 extern _Thread_local struct dispatch_tsd __dispatch_tsd;
@@ -206,6 +231,14 @@ extern pthread_key_t dispatch_bcounter_key;
 extern pthread_key_t dispatch_wlh_key;
 extern pthread_key_t dispatch_voucher_key;
 extern pthread_key_t dispatch_deferred_items_key;
+extern pthread_key_t dispatch_quantum_key;
+extern pthread_key_t dispatch_dsc_key;
+extern pthread_key_t dispatch_enqueue_key;
+extern pthread_key_t dispatch_msgv_aux_key;
+extern pthread_key_t dispatch_set_threadname_key;
+
+extern pthread_key_t os_workgroup_join_token_key;
+extern pthread_key_t os_workgroup_key;
 
 DISPATCH_TSD_INLINE
 static inline void

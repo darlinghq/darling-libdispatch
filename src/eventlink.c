@@ -1,9 +1,22 @@
-//
-//  eventlink.c
-//  libdispatch
-//
-//  Created by Rokhini Prabhu on 12/13/19.
-//
+/*
+ * Copyright (c) 2019-2020 Apple Inc. All rights reserved.
+ *
+ * @APPLE_APACHE_LICENSE_HEADER_START@
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * @APPLE_APACHE_LICENSE_HEADER_END@
+ */
 
 #include "internal.h"
 #include <os/assumes.h>
@@ -14,7 +27,7 @@ OS_OBJECT_CLASS_DECL(os_eventlink);
 #if !USE_OBJC
 OS_OBJECT_VTABLE_INSTANCE(os_eventlink,
 		(void (*)(_os_object_t))_os_eventlink_xref_dispose,
-		(void (*)(_os_object_t))_os_eventlink_dispose);
+		(void (*)(_os_object_t))_os_eventlink_explicit_dispose);
 #endif // USE_OBJC
 #define EVENTLINK_CLASS OS_OBJECT_VTABLE(os_eventlink)
 
@@ -42,6 +55,12 @@ _os_eventlink_dispose(os_eventlink_t ev) {
 	if (MACH_PORT_VALID(ev->ev_remote_port)) {
 		mach_port_deallocate(mach_task_self(), ev->ev_remote_port);
 	}
+}
+
+void
+_os_eventlink_explicit_dispose(os_eventlink_t ev) {
+	_os_eventlink_dispose(ev);
+	free(ev);
 }
 
 static inline os_eventlink_t

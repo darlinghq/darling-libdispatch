@@ -1,8 +1,8 @@
 /*
  * Checks that dispatch_get_global_queue accepts the cooperative-pool flag
- * (0x4) used by current macOS clients, maps it to the non-overcommit root
- * queue of the QOS class, and still rejects unknown flags and the
- * overcommit|cooperative combination.
+ * (0x4) used by current macOS clients, returns a queue of its own for the QOS
+ * class that still runs blocks after an extra dispatch_release, and still
+ * rejects unknown flags and the overcommit|cooperative combination.
  */
 #include <dispatch/dispatch.h>
 #include <stdio.h>
@@ -34,10 +34,13 @@ int main(void)
 		dispatch_queue_t q = dispatch_get_global_queue(classes[i].qos, COOPERATIVE);
 		snprintf(buf, sizeof(buf), "%s: cooperative queue is non-NULL", classes[i].name);
 		check(q != NULL, buf);
-		snprintf(buf, sizeof(buf), "%s: cooperative queue equals flags 0 queue", classes[i].name);
-		check(q == dispatch_get_global_queue(classes[i].qos, 0), buf);
+		snprintf(buf, sizeof(buf), "%s: cooperative queue differs from flags 0 queue", classes[i].name);
+		check(q != dispatch_get_global_queue(classes[i].qos, 0), buf);
 		long timedout = 1;
 		if (q) {
+			// no effect on a global queue
+			dispatch_release(q);
+			dispatch_release(q);
 			dispatch_semaphore_t sema = dispatch_semaphore_create(0);
 			dispatch_async(q, ^{ dispatch_semaphore_signal(sema); });
 			timedout = dispatch_semaphore_wait(sema,

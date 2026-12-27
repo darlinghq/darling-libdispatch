@@ -38,8 +38,59 @@ void _os_workgroup_interval_xref_dispose(os_workgroup_interval_t wgi);
 void _os_workgroup_interval_dispose(os_workgroup_interval_t wgi);
 void _os_workgroup_debug(os_workgroup_t wg, char *buf, size_t size);
 
+#if !USE_OBJC
+void _os_workgroup_explicit_xref_dispose(os_workgroup_t wg);
+void _os_workgroup_explicit_dispose(os_workgroup_t wg);
+
+void _os_workgroup_interval_explicit_xref_dispose(os_workgroup_interval_t wgi);
+void _os_workgroup_interval_explicit_dispose(os_workgroup_interval_t wgi);
+#endif
+
 extern pthread_key_t _os_workgroup_key;
 void _os_workgroup_tsd_cleanup(void *ctxt);
+void _os_workgroup_join_token_tsd_cleanup(void *ctxt);
+
+/*!
+ * @function _os_workgroup_join_update_wg
+ *
+ * @abstract
+ * Takes care of updating the os workgroup userspace object state.
+ * It is expected to be called after the calling thread has performed a
+ * corresponding work interval join in the kernel.
+ */
+void _os_workgroup_join_update_wg(os_workgroup_t wg, os_workgroup_join_token_t token);
+
+/*!
+ * @function _os_workgroup_leave_update_wg
+ *
+ * @abstract
+ * Takes care of updating the os workgroup userspace object state.
+ * It is expected to be called after the calling thread has performed a
+ * corresponding work interval leave in the kernel.
+ */
+void _os_workgroup_leave_update_wg(os_workgroup_t wg);
+
+/*!
+ * @function _os_workgroup_get_backing_workinterval
+ *
+ * @abstract
+ * Returns the work interval port backing this os workgroup, if available.
+ * This does *not* take an additional reference to a send right on the returned port.
+ */
+mach_port_t _os_workgroup_get_backing_workinterval(os_workgroup_t wg);
+
+void _workgroup_init(void);
+
+#if 1 || DISPATCH_DEBUG // log workload_id API adoption errors by default for now
+#define OS_WORKGROUP_LOG_ERRORS 1
+#endif
+
+#if OS_WORKGROUP_LOG_ERRORS
+#define _os_workgroup_error_log(m, ...) \
+		_dispatch_log("BUG IN CLIENT of %s: " m, __func__, ##__VA_ARGS__);
+#else
+#define _os_workgroup_error_log(m, ...) (void)m;
+#endif
 
 /*
  * os_workgroup_type_t is an internal representation that is a superset of types
@@ -60,8 +111,9 @@ struct os_workgroup_attr_s {
 	uint32_t sig;
 	uint32_t wg_attr_flags;
 	os_workgroup_type_t wg_type;
-	uint16_t empty;
-	uint32_t reserved[13];
+	uint16_t wg_telemetry_flavor;
+	uint32_t internal_wl_id_flags;
+	uint32_t reserved[12];
 };
 
 #define _OS_WORKGROUP_JOIN_TOKEN_SIG_INIT 0x4D5F5A58
@@ -73,9 +125,24 @@ struct os_workgroup_join_token_s {
 	uint64_t reserved[2];
 };
 
-struct os_workgroup_interval_data_s {
+#define OS_WORKGROUP_INTERVAL_DATA_FLAGS_MASK ( \
+		OS_WORKGROUP_INTERVAL_DATA_COMPLEXITY_DEFAULT | \
+		OS_WORKGROUP_INTERVAL_DATA_COMPLEXITY_HIGH \
+		)
+
+struct __attribute__((__packed__)) os_workgroup_interval_data_s {
 	uint32_t sig;
-	uint32_t reserved[14];
+	uint32_t wgid_flags;
+	void *telemetry_dst;
+	os_workgroup_telemetry_flavor_t telemetry_flavor;
+	uint16_t telemetry_size;
+	uint32_t padding;
+	uint64_t complexity;
+#if defined(__LP64__)
+	uint32_t reserved[7];
+#else
+	uint32_t reserved[8];
+#endif
 };
 
 /* This is lazily allocated if the arena is used by clients */
@@ -91,7 +158,7 @@ typedef struct os_workgroup_arena_s {
 #define OS_WORKGROUP_CANCELED (1 << 1)
 #define OS_WORKGROUP_LABEL_NEEDS_FREE (1 << 2)
 #define OS_WORKGROUP_INTERVAL_STARTED (1 << 3)
-
+#define OS_WORKGROUP_HAS_WORKLOAD_ID (1 << 4)
 
 /* Note that os_workgroup_type_t doesn't have to be in the wg_atomic_flags, we
  * just put it there to pack the struct.
@@ -166,10 +233,9 @@ _wg_arena(_os_workgroup_atomic_flags wgaf)
 	OS_OBJECT_STRUCT_HEADER(workgroup); \
 	const char *name; \
 	uint64_t volatile wg_state; \
-	union { \
-		work_interval_t wi; \
-		mach_port_t port; \
-	}; \
+	work_interval_t wi; \
+	mach_port_t port; \
+	uint16_t telemetry_flavor; \
 	OS_WORKGROUP_HEADER_INTERNAL;
 
 struct os_workgroup_s {
@@ -196,5 +262,10 @@ _Static_assert(sizeof(struct os_workgroup_join_token_s) == sizeof(struct os_work
 		"Incorrect size of workgroup join token structure");
 _Static_assert(sizeof(struct os_workgroup_interval_data_s) == sizeof(struct os_workgroup_interval_data_opaque_s),
 		"Incorrect size of workgroup interval data structure");
+
+#define OS_WORKGROUP_TELEMETRY_BASIC_SIZE_V1 40
+
+_Static_assert(sizeof(struct os_workgroup_telemetry_basic_s) == OS_WORKGROUP_TELEMETRY_BASIC_SIZE_V1,
+			   "Unexpected size of os workgroup telemetry basic structure");
 
 #endif /* __OS_WORKGROUP_INTERNAL__ */

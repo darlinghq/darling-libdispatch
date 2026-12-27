@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/libdispatch/tree/libdispatch-1271.120.2
+https://github.com/apple-oss-distributions/libdispatch/tree/libdispatch-1542.100.32
 
 ## Updating Source
 
